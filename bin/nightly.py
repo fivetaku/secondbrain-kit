@@ -63,6 +63,13 @@ def build_stages(with_consolidate: bool = False) -> List[Stage]:
         # 가린다. 이 단계는 Chroma 를 쥔 워커를 강제 종료하므로 반드시 preflight(워커 재기동) 앞에 둔다 —
         # 뒤에 두면 automemory 저장이 연결 거부로 실패한다(실사용에서 5일 연속 실패한 원인).
         stages.insert(0, Stage('pii', [py, str(BIN / 'sb_pii_sweep.py'), '--chroma', '--json'], 900))
+    # 질의 의도 판정기(sb_intent): 한 번 학습해 모델이 있는 PC만 매일 다시 학습한다(새 프롬프트 반영). 실패해도 옛 모델이 남는다.
+    try:
+        import sb_intent
+        if Path(sb_intent.model_path()).is_file():
+            stages.append(Stage('intent', [py, str(BIN / 'sb_intent.py'), 'train'], 900))
+    except Exception:  # noqa: BLE001
+        pass
     if with_consolidate:
         stages.append(Stage('consolidate', [py, str(BIN / 'consolidate.py'), 'run',
                                             '--since-days', os.environ.get('SB_CONS_SINCE_DAYS', '7'),

@@ -116,6 +116,7 @@ class Vectors:
     def __init__(self):
         self.lock = threading.Lock()
         self.col = self.client = self.stack = None
+        self.dim = None
         self.opened = 0.0
         self.error = None
         threading.Thread(target=self._open, daemon=True).start()
@@ -139,12 +140,33 @@ class Vectors:
                 client = chromadb.PersistentClient(path=snap, settings=Settings(anonymized_telemetry=False))
                 col = client.get_collection('cm__claude-mem')
                 col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
+                try:
+                    one = col.get(limit=1, include=['embeddings'])['embeddings']
+                    self.dim = len(one[0]) if one is not None and len(one) else None
+                except Exception:  # noqa: BLE001
+                    self.dim = None
                 self.stack, self.client, self.col = stack, client, col
                 self.opened, self.error = time.time(), None
             except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 키워드만 쓴다
                 self.error = str(exc)[:300]
                 self._close()
                 self.opened = time.time()
+
+    def embed(self, query):
+        """질의 임베딩(컬렉션과 같은 함수). 벡터를 아직 못 쓰면 None."""
+        col = self.col
+        if col is None:
+            return None
+        try:
+            import sb_intent
+            ef = sb_intent.embedder(col)
+            if not ef:
+                return None
+            v = [float(x) for x in ef([query])[0]]   # numpy float32 목록은 chroma query_embeddings 가 거부한다
+            return v if self.dim is None or len(v) == self.dim else None   # 저장 벡터와 차원이 다르면 쓰지 않는다
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)[:300]
+            return None
 
     def _close(self):
         for close in (getattr(self.client, 'close', None), getattr(self.stack, 'close', None)):
@@ -155,7 +177,7 @@ class Vectors:
                 pass
         self.col = self.client = self.stack = None
 
-    def search(self, query, n):
+    def search(self, query, n, emb=None):
         if time.time() - self.opened > VEC_REFRESH and not self.lock.locked():
             threading.Thread(target=self._open, daemon=True).start()
         if not self.lock.acquire(blocking=False):
@@ -163,7 +185,10 @@ class Vectors:
         try:
             if self.col is None:
                 return None
-            r = self.col.query(query_texts=[query], n_results=n * 9, include=['metadatas', 'distances'])
+            if emb is not None:   # 의도 판정에 쓴 질의 임베딩을 그대로 — 질의마다 임베딩은 한 번
+                r = self.col.query(query_embeddings=[emb], n_results=n * 9, include=['metadatas', 'distances'])
+            else:
+                r = self.col.query(query_texts=[query], n_results=n * 9, include=['metadatas', 'distances'])
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)[:300]
             return None
@@ -240,6 +265,22 @@ class Engine:
         self.sync(force=True)
         self.vectors = Vectors() if HYBRID else None
         self.reranker = Reranker() if HYBRID and os.environ.get('SB_RECALLD_RERANK', '1') == '1' else None
+        self.intent, self.intent_mtime = None, 0.0
+        self._load_intent()
+
+    def _load_intent(self):
+        """질의 의도 판정기(sb_intent) — 모델 파일이 바뀌면 다시 읽는다. SB_RECALLD_INTENT=0 이면 끈다."""
+        if os.environ.get('SB_RECALLD_INTENT', '1') == '0':
+            self.intent = None
+            return
+        try:
+            import sb_intent
+            path = sb_intent.model_path()
+            m = os.path.getmtime(path)
+            if m != self.intent_mtime:
+                self.intent, self.intent_mtime = sb_intent.load(path), m
+        except (OSError, ImportError):
+            self.intent = None
 
     def sync(self, force=False):
         """force=True(기동 시)만 요청 전에 끝낸다. 평소에는 백그라운드 스레드 하나로 돌리고 즉시 돌아간다."""
@@ -258,6 +299,8 @@ class Engine:
                     r = self.ko.ensure_current()
                     if force or not self.df or (isinstance(r, dict) and (r.get('indexed') or r.get('removed'))):
                         self._load_df()
+                    if not force:
+                        self._load_intent()
                 except Exception:  # noqa: BLE001
                     pass
                 self.last_sync = time.time()
@@ -305,7 +348,10 @@ class Engine:
             seen = {r[0] for r in rows}
             rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
         lexical = rows
-        ranked = self._hybrid(query, lexical) if HYBRID else None
+        clf = getattr(self, 'intent', None)
+        embed = getattr(self.vectors, 'embed', None) if getattr(self, 'vectors', None) else None
+        emb = embed(query) if (embed and (HYBRID or clf)) else None
+        ranked = self._hybrid(query, lexical, emb) if HYBRID else None
         if ranked:   # 보여줄 순서만 하이브리드 순서로 바꾸고, 판정은 아래에서 키워드 순서로 한다
             by_id = {r[0]: r for r in lexical}
             rows = [by_id.get(i, (i, 0.0, '', '')) for i in ranked]
@@ -330,16 +376,27 @@ class Engine:
                     if self.n_docs >= 50 else matched)   # 기록이 적으면 빈도 비율이 무의미
             cov = matched / len(counted)
         gate = gate_pass(matched, cov, rare)
+        intent = None
+        if gate and clf and emb is not None:   # 단어는 겹쳐도 '일 질문'이 아니면(일반 지식·일상 질문) 주입하지 않는다
+            try:
+                import sb_intent
+                intent = round(sb_intent.score(clf, emb), 3)
+                gate = intent >= clf['threshold']
+            except Exception:  # noqa: BLE001 — 판정기 오류는 기존 문턱 결과를 그대로 둔다
+                intent = None
         items = []
         for oid, score, proj, _body in rows:
             m = meta.get(oid, {})
             items.append({'id': oid, 'score': round(-score, 3), 'project': proj or m.get('project', ''),
                           'title': m.get('title', ''), 'date': m.get('date', '')})
-        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks}
+        g = {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}
+        if intent is not None:
+            g['intent'] = intent
+        return {'items': items, 'gate': g, 'tokens': toks}
 
-    def _hybrid(self, query, lexical):
+    def _hybrid(self, query, lexical, emb=None):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지)."""
-        vec = self.vectors.search(query, CANDIDATES) if self.vectors else None
+        vec = self.vectors.search(query, CANDIDATES, emb) if self.vectors else None
         if not vec:
             return None
         order = fuse([(r[0], -r[1]) for r in lexical[:CANDIDATES]], vec)[:CANDIDATES]
