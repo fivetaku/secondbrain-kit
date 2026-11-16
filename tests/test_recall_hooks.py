@@ -328,9 +328,13 @@ class StopGateScopeTest(unittest.TestCase):
         from unittest import mock
         sys.path.insert(0, str(KIT / 'hooks'))
         import sb_recall
+        # 2026-11-17: 이 시험이 실제 홈의 logs/recall.jsonl 에 줄을 쓰고 떠 있는 회수 서버(37791)에 질의하던 것을 막는다 —
+        # 기록은 임시 SB_HOME 으로, 백엔드는 아래에서 대역으로 바꾼 워커 경로(search)로 고정한다.
         with tempfile.TemporaryDirectory() as gate, tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {'SB_RECALL_GATE_DIR': gate}), \
+                tempfile.TemporaryDirectory() as sbhome, \
+                mock.patch.dict(os.environ, {'SB_RECALL_GATE_DIR': gate, 'SB_HOME': sbhome}), \
                 mock.patch.object(sb_recall, 'STATE_DIR', state), \
+                mock.patch.object(sb_recall, 'BACKEND', 'worker'), \
                 mock.patch.object(sb_recall, 'gate', return_value=True), \
                 mock.patch.object(sb_recall, 'search', return_value=[{'id': 1}]), \
                 mock.patch.object(sb_recall, 'enrich', return_value=[{'id': 1, 'date': '09-01', 'title': 't'}]), \

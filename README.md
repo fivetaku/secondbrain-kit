@@ -134,6 +134,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 - 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고, 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
+- `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
 - 끄기: `SB_HEALTH=0`(세션 시작 점검 전부. `sb health`·야간 health 단계는 그대로 돈다) · `SB_HEALTH_AUTOFIX=0`(자동 복구만) · `SB_WORKER_AUTOSTART` / `SB_OLLAMA_AUTOSTART` / `SB_PROXY_AUTOSTART=0`(개별 기동)
 
 ## 회수 서버·오류 회수·교정 감지
@@ -183,6 +184,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_MAX` | `5` | 회수 목록 최대 줄 수 |
 | `SB_RECALL_BODIES` | `3` | 요지를 붙일 상위 건수. `0`이면 제목만 |
 | `SB_RECALL_BACKEND` | `recalld` | `worker`면 상주 서버 대신 claude-mem 워커 의미 검색(관련도 문턱 없음) |
+| `SB_RECALL_TRACE` | `1` | `0`이면 단계별 계측(`logs/recall.jsonl`의 `trace`·`skip`·`recalld`·`backend`와 건너뜀 줄, `logs/injection.jsonl`의 층별 필드)을 남기지 않는다. 주입 동작은 어느 쪽이든 같다 |
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
 | `SB_RECALLD_TIMEOUT` | `3` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 15초). 0 이하나 숫자가 아니면 3 |

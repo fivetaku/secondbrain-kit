@@ -11,7 +11,10 @@
     → 관련 결과 유지 98%, 무관 질문 주입률 100% → 30%
 
   GET /health                         {"ok":true,"max_id":…}
-  GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass"}}
+  GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass","judge_id","vectors","rerank"}}
+      계측 필드(2026-11-17, 순서·주입에는 영향 없음): gate.judge_id = 판정에 쓴 문서 id(없으면 null),
+      gate.vectors = on(벡터 결합 순서 사용) | off(벡터가 켜져 있으나 이번 응답엔 못 씀 → 키워드 순서) | none(하이브리드 꺼짐),
+      gate.rerank = 재순위기가 이번 순서에 쓰였는가, items[].lex_rank = 키워드 후보 안 순위(1부터, 벡터로만 잡혔으면 null)
 
   python bin/sb_recalld.py serve [--port 37791] [--idle-hours 6]
   python bin/sb_recalld.py ensure     # 떠 있지 않으면 백그라운드로 띄운다
@@ -382,7 +385,8 @@ class Engine:
         self.sync()
         toks = self.nouns(query)
         if not toks:
-            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}, 'tokens': []}
+            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False, 'judge_id': None,
+                                          'vectors': self._vectors_state(False), 'rerank': False}, 'tokens': []}
         match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks)
         width = max(limit * 2, CANDIDATES) if HYBRID else limit * 2
         with closing(self.ko.open_index(create=False)) as conn:
@@ -390,7 +394,8 @@ class Engine:
             seen = {r[0] for r in rows}
             rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
         lexical = rows
-        ranked = self._hybrid(query, lexical) if HYBRID else None
+        used = {}   # 계측: 이번 응답에 재순위기가 쓰였는가(_hybrid 가 채운다)
+        ranked = self._hybrid(query, lexical, used) if HYBRID else None
         if ranked:   # 보여줄 순서만 하이브리드 순서로 바꾸고, 판정은 아래에서 키워드 순서로 한다
             by_id = {r[0]: r for r in lexical}
             rows = [by_id.get(i, (i, 0.0, '', '')) for i in ranked]
@@ -441,16 +446,29 @@ class Engine:
             returned = {r[0] for r in rows}
             judge = next((r for r in alive if r[0] in returned and passes(r)), judge)
         matched, cov, gate = judge_body(judge[3]) if judge else (0, 0.0, False)
+        lex_rank = {r[0]: n for n, r in enumerate(lexical, 1)}   # 계측: 키워드 후보 안 순위(판정은 이 순서의 첫 생존 문서)
         items = []
         for oid, score, proj, _body in rows:
             m = meta.get(oid, {})
             items.append({'id': oid, 'score': round(-score, 3), 'project': proj or m.get('project', ''),
                           'title': m.get('title', ''), 'date': m.get('date', ''),
-                          'pass': passes((oid, score, proj, _body))})   # 이 기록 자체가 문턱을 넘는가(훅의 같은 프로젝트 우대 조건)
-        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks}
+                          'pass': passes((oid, score, proj, _body)),   # 이 기록 자체가 문턱을 넘는가(훅의 같은 프로젝트 우대 조건)
+                          'lex_rank': lex_rank.get(oid)})
+        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate,
+                                         'judge_id': judge[0] if judge else None,
+                                         'vectors': self._vectors_state(bool(ranked)),
+                                         'rerank': bool(ranked) and bool(used.get('rerank'))}, 'tokens': toks}
 
-    def _hybrid(self, query, lexical):
-        """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지)."""
+    def _vectors_state(self, used):
+        """계측용 벡터 사용 표시 — none: 하이브리드가 꺼져 벡터가 아예 없음, on: 이번 응답 순서에 벡터 결합을 씀,
+        off: 벡터가 켜져 있지만 이번 응답에는 못 씀(적재 전·갱신 중·오류·결과 없음 → 키워드 순서)."""
+        if not HYBRID or getattr(self, 'vectors', None) is None:
+            return 'none'
+        return 'on' if used else 'off'
+
+    def _hybrid(self, query, lexical, used=None):
+        """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
+        used(dict)를 주면 재순위기가 실제로 순서를 바꿨는지(rerank)를 적어 준다 — 계측용, 결과는 같다."""
         vec = self.vectors.search(query, CANDIDATES) if self.vectors else None
         if not vec:
             return None
@@ -461,6 +479,8 @@ class Engine:
             reordered = self.reranker.order(query, ids, [texts[i] for i in ids]) if self.reranker else None
         except Exception:  # noqa: BLE001
             reordered = None
+        if used is not None:
+            used['rerank'] = bool(reordered)
         return reordered or ids
 
     @staticmethod

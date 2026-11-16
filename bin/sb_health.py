@@ -495,6 +495,8 @@ def recall_usage(days: int = 7) -> Dict[str, Any]:
         if ev.get('automation'):   # 자동화로 판정해 회수를 건너뛴 줄(M3-T3)은 주입 시도가 아니다
             out['automation'] += 1
             continue
+        if ev.get('skip') and 'ids' not in ev and 'failed' not in ev:
+            continue               # 계측(2026-11-17): 짧은 프롬프트·재제출 등 회수를 건너뛴 사유만 적힌 줄도 시도가 아니다
         out['injections'] += 1
         out['empty'] += 0 if ev.get('ids') else 1
         out['history_hints'] += 1 if ev.get('hint') else 0

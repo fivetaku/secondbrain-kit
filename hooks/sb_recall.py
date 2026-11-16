@@ -9,6 +9,9 @@ Design (2026-09-09, owner decision "알아서 가져다 쓰되 낭비는 말 것
   4. Dedupe per session — an ID shown once is not shown again in that session.
 Fail-open: any error → no output, exit 0. Never blocks the prompt.
 Opt-out: SB_RECALL=0 in the environment (used by nightly/automation callers).
+
+계측(2026-11-17): logs/recall.jsonl 한 줄에 후보마다 떨어진 단계('trace')와 회수를 건너뛴 사유('skip')를 남긴다.
+주입 동작은 바꾸지 않는다. 본문·제목·프롬프트 원문은 넣지 않는다. 끄기: SB_RECALL_TRACE=0.
 """
 import json, os, re, sys, tempfile, time, urllib.parse, urllib.request
 from pathlib import Path
@@ -41,6 +44,205 @@ FAIL_NOTICE = ("[세컨브레인 회수 실패] 회수 서버(recalld·worker)�
 # 추가로 건너뛸 프롬프트 접두어(자동화 루프 등). 예: SB_RECALL_SKIP_PREFIXES="[fablize,/loop"
 SKIP_PREFIXES = tuple(x for x in os.environ.get("SB_RECALL_SKIP_PREFIXES", "").split(",") if x)
 SHORT_CMDS = re.compile(r"^(ㄱ+|ㄴ+|ㅇ+|ok|okay|yes|no|응|네|아니|계속|진행|진행해|진행시켜라?|해줘|해|고고|다시|취소|중단|멈춰|스톱|stop|continue|go)[.!~ ]*$", re.I)
+
+
+# ── 단계별 탈락 계측(2026-11-17 구조 리뷰) ─────────────────────────────────────────
+# "왜 이 프롬프트에 아무것도 안 붙었나·왜 이 기록이 붙었나"를 로그만 보고 알 수 있게 recall.jsonl 에 필드를 더한다.
+#   trace   후보(서버가 준 순서)마다 떨어진 단계 하나와 값싼 특징 — build_trace 참조
+#   skip    회수 자체를 건너뛴 사유: short·command·short_cmd·skip_prefix(프롬프트 게이트) / automation·codex_automation /
+#           resubmit(같은 프롬프트 재제출) / lock_busy(원장 잠금 경합) / worker_fallback(recalld 무응답 → 워커) /
+#           backend_failed(두 백엔드 모두 실패)
+#   recalld recalld 가 답하지 못한 이유: timeout·down·error·db(다른 DB 를 보는 서버)
+#   backend 실제로 후보를 준 백엔드: recalld·worker·none
+# 주입 동작은 바꾸지 않는다(기록만). 본문·제목·프롬프트 원문·짧은 프롬프트의 해시는 넣지 않는다.
+# 끄기: SB_RECALL_TRACE=0 — 위 필드와 '건너뜀만 적힌 줄'이 사라져 예전 기록 모양으로 돌아간다.
+TRACE = {}             # 이번 실행의 계측 메모: cands(후보 원본)·drop{id: 단계}·meta{id: (날짜, project)}·recalld(무응답 이유)
+TRACE_LINE_MAX = 2000  # 기록 한 줄 상한(UTF-8 바이트). 넘으면 trace 를 id·단계만 남기고(trace_cut 1), 그래도 넘으면 뺀다(trace_cut 2)
+TRACE_STAGES = ("gate_closed", "own_session", "fresh", "enrich_failed", "superseded", "brief_title", "cross_project",
+                "seen", "max_items", "injected")
+
+
+def trace_on() -> bool:
+    return os.environ.get("SB_RECALL_TRACE", "1") != "0"
+
+
+def _t_drop(oid, stage: str) -> None:
+    """후보가 떨어진 단계를 적는다(먼저 적힌 단계가 남는다). 계측은 어떤 경우에도 훅을 멈추지 않는다."""
+    try:
+        TRACE.setdefault("drop", {}).setdefault(oid, stage)
+    except Exception:
+        pass
+
+
+def _t_drop_all(items, stage: str) -> None:
+    try:
+        for it in items:
+            _t_drop(it.get("id"), stage)
+    except Exception:
+        pass
+
+
+def _t_pick(items):
+    """후보에서 계측에 쓸 값만 뽑은 사본 — 제목·본문은 담지 않는다."""
+    return [{k: it.get(k) for k in ("id", "project", "date", "pass", "lex_rank")} for it in items if isinstance(it, dict)]
+
+
+def _t_cands(items) -> None:
+    """recalld 가 준 후보 원본(순서 그대로). 문턱이 닫혀 주입 후보가 비어도 '무엇이 닫힌 문 뒤에 있었나'가 남는다."""
+    try:
+        TRACE["cands"] = _t_pick(items)
+    except Exception:
+        pass
+
+
+def _t_source(items):
+    """trace 의 후보 목록 — recalld 응답이 있으면 그 원본, 없으면(워커·시험용 대역) 지금 받은 목록."""
+    try:
+        return TRACE["cands"] if "cands" in TRACE else _t_pick(items)
+    except Exception:
+        return []
+
+
+def _t_meta(meta) -> None:
+    """enrich 가 읽은 기록 날짜·project 를 남긴다(소급 적재는 session_date 가 기록 날짜) — 워커 후보의 나이 계산용."""
+    try:
+        out = TRACE.setdefault("meta", {})
+        for oid, row in meta.items():
+            sd = re.search(r'"session_date":"(\d{4}-\d{2}-\d{2})"', row[3] or "")
+            out[oid] = (sd.group(1) if sd else (row[0] or ""), row[1] or "")
+    except Exception:
+        pass
+
+
+def _recalld_error(exc) -> str:
+    """recalld 가 답하지 못한 이유 — timeout(대기 시간 초과) | down(연결 거부·끊김) | error(그 밖: 5xx·깨진 응답)."""
+    try:
+        import socket
+        why = getattr(exc, "reason", None) or exc
+        if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(why, (TimeoutError, socket.timeout)) \
+                or "timed out" in str(why).lower():
+            return "timeout"
+        if isinstance(why, ConnectionError):
+            return "down"
+    except Exception:
+        pass
+    return "error"
+
+
+def _age_days(day):
+    """'YYYY-MM-DD…' → 오늘까지 지난 날 수(정수, 앞날이면 0). 못 읽으면 None."""
+    try:
+        import datetime
+        return max(0, (datetime.date.today() - datetime.date.fromisoformat(str(day)[:10])).days)
+    except Exception:
+        return None
+
+
+def gate_skip_reason(prompt: str) -> str:
+    """gate() 가 프롬프트 모양 때문에 닫힌 이유(계측용, gate() 와 같은 조건). 열려 있으면 ''."""
+    p = prompt.strip()
+    if p.startswith("/") or p.startswith("<"):
+        return "command"
+    if SHORT_CMDS.match(p):
+        return "short_cmd"
+    if len(p) < MIN_PROMPT:
+        return "short"
+    if SKIP_PREFIXES and p.startswith(SKIP_PREFIXES):
+        return "skip_prefix"
+    return ""
+
+
+def _skip_field(reason: str) -> dict:
+    return {"skip": reason} if trace_on() else {}
+
+
+def skip_log(sid: str, project: str, reason: str) -> None:
+    """회수를 건너뛴 프롬프트를 사유만 한 줄로 남긴다(ids·ms 없음 — sb health·5단계는 이 줄을 주입 시도로 세지 않는다)."""
+    if not trace_on():
+        return
+    try:
+        recall_log({"sid": hashlib_sid(sid), "project": project, "skip": reason})
+    except Exception:
+        pass
+
+
+def build_trace(cands, kept, injected, seen, project, gate_closed=False):
+    """후보마다 떨어진 단계 하나와 값싼 특징(본문·제목 없음). cands 는 서버가 준 순서.
+      id   관측 id
+      st   떨어진 단계: gate_closed(관련도 문턱이 닫힘) · own_session(이 세션이 만든 기록) · fresh(20분 안 실시간 기록) ·
+           enrich_failed(DB 를 못 읽어 전부 버림) · superseded(새 판으로 대체된 메모리) · brief_title(정기 브리핑 제목) ·
+           cross_project(다른 프로젝트 + 제목 단어 겹침 2개 미만) · seen(이 세션에 이미 주입) · max_items(상위 N건 밖) ·
+           injected(주입됨). 그 밖은 unknown
+      sp   같은 프로젝트인가(프로젝트를 모르면 null)
+      age  기록 날짜부터 지난 날 수(모르면 null)
+      p    그 기록 자체가 관련도 문턱을 넘는가(recalld 'pass', 워커 후보는 null)
+      r    서버가 준 순서(1부터)
+      lx   키워드 순위(벡터로만 잡혔거나 모르면 null)"""
+    drop, meta = TRACE.get("drop", {}), TRACE.get("meta", {})
+    kept_ids = {it["id"] for it in kept}
+    inj = {it["id"] for it in injected}
+    pkey = norm_project(project)
+    keys, out = {}, []
+    for rank, c in enumerate(cands, 1):
+        oid = c.get("id")
+        if gate_closed:
+            st = "gate_closed"
+        elif oid in drop:
+            st = drop[oid]
+        elif oid in inj:
+            st = "injected"
+        elif oid in seen:
+            st = "seen"
+        elif oid in kept_ids:
+            st = "max_items"
+        else:
+            st = "unknown"
+        day, proj = meta.get(oid, ("", ""))
+        proj = proj or c.get("project") or ""
+        if proj not in keys:
+            keys[proj] = norm_project(proj)
+        age = _age_days(c.get("date"))
+        if age is None:
+            age = _age_days(day)
+        ok, lx = c.get("pass"), c.get("lex_rank")
+        out.append({"id": oid, "st": st, "sp": (keys[proj] == pkey) if (pkey and proj) else None, "age": age,
+                    "p": ok if isinstance(ok, bool) else None, "r": rank,
+                    "lx": lx if isinstance(lx, int) and not isinstance(lx, bool) else None})
+    return out
+
+
+def _line_bytes(event: dict) -> int:
+    return len(json.dumps({"ts": "0" * 19, **event}, ensure_ascii=False).encode("utf-8")) + 1
+
+
+def _traced(event: dict, cands, kept, injected, seen, project: str, fell_back: bool) -> dict:
+    """기록 줄 뒤에 계측 필드(backend·skip·recalld·trace)를 붙인다. 꺼져 있거나 계측이 실패하면 받은 줄 그대로."""
+    if not trace_on():
+        return event
+    try:
+        worker = fell_back or BACKEND != "recalld"
+        ev = dict(event, backend="worker" if worker else "recalld")
+        if fell_back:
+            ev.update(skip="worker_fallback", recalld=TRACE.get("recalld") or "error")
+        closed = not worker and "cands" in TRACE and not (LAST.get("gate") or {}).get("pass")
+        ev["trace"] = build_trace(cands, kept, injected, seen, project, closed)
+        if _line_bytes(ev) <= TRACE_LINE_MAX:
+            return ev
+        slim = dict(ev, trace=[{"id": t["id"], "st": t["st"]} for t in ev["trace"]], trace_cut=1)
+        if _line_bytes(slim) <= TRACE_LINE_MAX:
+            return slim
+        slim.pop("trace")
+        slim["trace_cut"] = 2
+        return slim
+    except Exception:
+        return event
+
+
+def _fail_fields(fell_back: bool) -> dict:
+    """두 백엔드가 모두 실패한 줄에 붙일 계측 필드."""
+    if not trace_on():
+        return {}
+    return {"backend": "none", "skip": "backend_failed", **({"recalld": TRACE.get("recalld") or "error"} if fell_back else {})}
 
 
 def gate(prompt: str) -> bool:
@@ -307,7 +509,8 @@ def recalld_search(prompt: str, project: str):
             {"q": prompt[:500], "project": project, "limit": str(FETCH)})
         with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
             d = json.loads(r.read().decode("utf-8"))
-    except Exception:
+    except Exception as exc:
+        TRACE["recalld"] = _recalld_error(exc)   # 계측: 왜 워커로 넘어갔나
         try:
             import sb_recalld
             sb_recalld.ensure_running()
@@ -315,8 +518,10 @@ def recalld_search(prompt: str, project: str):
             pass
         return None
     if d.get("db") and d["db"] != sb_recalld.db_path():   # 다른 DB 를 보는 서버(테스트 등) — 쓰지 않는다
+        TRACE["recalld"] = "db"
         return None
     LAST.update(gate=d.get("gate"), cand=[it["id"] for it in d.get("items", [])])
+    _t_cands(d.get("items", []))   # 계측: 문턱이 닫혀도 후보는 남긴다
     if not (d.get("gate") or {}).get("pass"):
         return []
     return [{"id": it["id"], "date": it.get("date", ""), "kind": "", "title": it.get("title", ""),
@@ -347,16 +552,21 @@ def enrich(items, content_session_id: str):
         # DB 를 못 읽으면(설치 직후 없음·스키마 변경·잠김) 자기 세션·20분 내 기록과 project 를 거를 수 없다.
         # 거르지 않은 후보를 내보내지 않고 실패만 남긴다(M3 Pro 리뷰 P1-9). 예전처럼 그대로 내보내기: SB_RECALL_ENRICH_FAIL_OPEN=1
         LAST["enrich_failed"] = type(exc).__name__
+        if os.environ.get("SB_RECALL_ENRICH_FAIL_OPEN") != "1":
+            _t_drop_all(items, "enrich_failed")
         return items if os.environ.get("SB_RECALL_ENRICH_FAIL_OPEN") == "1" else []
+    _t_meta(meta)
     cutoff = (time.time() - FRESH_MINUTES * 60) * 1000
     out = []
     for it in items:
         if it["id"] in own:
+            _t_drop(it["id"], "own_session")
             continue
         d, proj, ep, md = meta.get(it["id"], ("", "", 0, ""))
         # 소급 적재(import/backfill/automemory-sync)는 created_at 이 적재 시각일 뿐 "지금 벌어지는 일"이 아니다.
         imported = any(k in md for k in ('"kind":"import"', '"kind":"automemory-sync"', 'backfill'))
         if ep and ep > cutoff and not imported:
+            _t_drop(it["id"], "fresh")
             continue
         sd = re.search(r'"session_date":"(\d{4}-\d{2}-\d{2})"', md)
         if sd:
@@ -440,11 +650,14 @@ def refine(items, prompt: str, project: str):
     out = []
     for it in items:
         if it["id"] in drop:
+            _t_drop(it["id"], "superseded")
             continue
         if not want_brief and BRIEF_TITLE.search(it.get("title", "")):
+            _t_drop(it["id"], "brief_title")
             continue
         proj = norm_project(it.get("project") or "")
         if pkey and proj and proj != pkey and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
+            _t_drop(it["id"], "cross_project")
             continue
         out.append(it)
     # 같은 주제면 최신판이 먼저 — 상위 N건만 요지가 붙으므로 낡은 판이 요지를 차지하지 않게(2026-10-05)
@@ -635,13 +848,16 @@ def main():
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from codex_hook import is_automation
             if is_automation(raw):
+                if not (os.environ.get("CLAUDE_MEM_INTERNAL") == "1" or os.environ.get("SB_RECALL", "1") == "0"):
+                    skip_log(sid, _cwd_project(str(raw.get("cwd") or "")), "codex_automation")
                 return
         except Exception:
             # 판정기를 못 불러오거나 판정 중 오류 — 자동화 세션에 주입·교정 판정이 새지 않게 닫는 쪽으로 멈추고,
             # sb_health·sb_setup 이 볼 수 있게 남긴다(M3 Pro 리뷰 P1-8). 예전처럼 진행: SB_CODEX_DETECTOR_FAIL_OPEN=1
             if os.environ.get("SB_CODEX_DETECTOR_FAIL_OPEN") != "1":
                 if not (os.environ.get("CLAUDE_MEM_INTERNAL") == "1" or os.environ.get("SB_RECALL", "1") == "0"):
-                    recall_log({"sid": hashlib_sid(sid), "automation": True, "why": "codex_detector_error"})
+                    recall_log({"sid": hashlib_sid(sid), "automation": True, "why": "codex_detector_error",
+                                **_skip_field("automation")})
                 return
     os.makedirs(STATE_DIR, exist_ok=True)
     internal = os.environ.get("CLAUDE_MEM_INTERNAL") == "1" or os.environ.get("SB_RECALL", "1") == "0"
@@ -654,10 +870,11 @@ def main():
         else correction_note(sid, prompt, str(raw.get("cwd") or ""))
     if why:   # M3-T3: 자동화면 회수 주입 없이 기록만. sb_health 는 automation 줄을 주입으로 세지 않는다
         recall_log({"sid": hashlib_sid(sid), "project": _cwd_project(str(raw.get("cwd") or "")),
-                    "automation": True, "why": why})
+                    "automation": True, "why": why, **_skip_field("automation")})
         emit(corr)
         return
     if not gate(prompt):
+        skip_log(sid, _cwd_project(str(raw.get("cwd") or "")), gate_skip_reason(prompt) or "gate")
         emit(corr)
         return
     # claude-mem 의 project 는 cwd 폴더 이름이다(sb_scope id 와 다른 이름공간). 홈 표기·별칭은 hook_project 가 맞춘다.
@@ -683,6 +900,7 @@ def main():
         if lk.f:
             lk.f.close()
         if not _lock_unsupported(state_path):
+            skip_log(sid, project, "lock_busy")
             emit(corr)
             return
         lk = None
@@ -703,32 +921,37 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     except Exception:
         seen, last = set(), ""
     if ph == last:      # identical re-submission → nothing new to add
+        skip_log(sid, project, "resubmit")
         emit(corr)
         return
+    TRACE.clear()       # 계측 메모는 프롬프트 한 번 단위
     t0 = time.time()
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
     if BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
         items = recalld_search(prompt, project)
         gated = bool(items)
+    fell = BACKEND == "recalld" and items is None   # 계측: recalld 가 답하지 못해 워커로 넘어갔는가
     if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
         try:
             items = search(prompt, project)
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,
-                        "ms": int((time.time() - t0) * 1000)})
+                        "ms": int((time.time() - t0) * 1000), **_fail_fields(fell)})
             sys.stderr.write(f"sb-recall: recall unavailable ({type(exc).__name__})\n")
             emit("\n\n".join(x for x in (corr, FAIL_NOTICE) if x))
             return
+    cands = _t_source(items)   # 계측: 거르기 전 후보(서버가 준 순서)
     items = refine(enrich(items, sid), prompt, project)
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
     hint = TIME_HINT if is_history_question(prompt) else ""
-    recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
-                "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
-                "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
-                "kept": [it["id"] for it in items], "max": MAX_ITEMS,
-                **({"enrich_failed": LAST["enrich_failed"]} if LAST.get("enrich_failed") else {})})
+    recall_log(_traced({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
+                        "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
+                        "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
+                        "kept": [it["id"] for it in items], "max": MAX_ITEMS,
+                        **({"enrich_failed": LAST["enrich_failed"]} if LAST.get("enrich_failed") else {})},
+                       cands, items, fresh, seen, project, fell))
     if not fresh and not hint:
         emit(corr)
         return

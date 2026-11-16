@@ -71,8 +71,9 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | claude-mem 훅 실패 | `~/.claude-mem/logs/runner-errors.log` |
 | 관측 생성 LLM 상태 | `~/.claude-mem/observer-health.json` |
 | 야간 배치 | `~/.secondbrain/logs/nightly.log`, `nightly_status.json` (status: ok/partial/failed/skipped) |
-| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음) |
+| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음. 층별: `l2_keys`·`l1_ids`·`l3_titles`·`corrections`) |
 | 회수 활용·게이트 판정 | `~/.secondbrain/logs/recall.jsonl`, `logs/recall-gate.jsonl` |
+| 회수 단계별 탈락 사유 | `logs/recall.jsonl`의 `trace`(후보별 단계)·`skip`(건너뛴 사유)·`recalld`(서버 무응답 이유). 끄기 `SB_RECALL_TRACE=0` |
 | 오류 시점 회수 | `~/.secondbrain/logs/error_recall.jsonl` (서명 해시·기록 ID만) |
 | 교정 후보 대기열 / 판정 LLM 설정 | `~/.secondbrain/index/correction_candidates.jsonl` / `index/correction_llm.json` |
 | 기록층 점검 결과 | `~/.secondbrain/logs/health.json` |

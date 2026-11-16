@@ -4,6 +4,10 @@
 Claude Code 와 Codex 가 같은 스크립트를 쓴다: `session_context.py --harness claude|codex`.
 입력: stdin 훅 JSON(cwd 사용). 출력: hookSpecificOutput.additionalContext.
 어떤 오류도 세션 시작을 막지 않는다(항상 exit 0). 끄기: SB_SESSION_CONTEXT=0.
+
+계측(2026-11-17): logs/injection.jsonl 한 줄에 층별로 무엇을 실었는지 따로 남긴다 — l2_keys(채택 사실 fact_key, 값 없음)·
+l2_total·l1_ids(미결 id)·l1_total·l3_titles(규칙 제목 수)·l3_total·corrections(교정 후보 수). 주입 내용은 그대로.
+끄기: SB_RECALL_TRACE=0(회수 훅 계측과 같은 스위치).
 """
 import argparse
 import datetime as _dt
@@ -23,12 +27,30 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'bin'))
 
 
+LAYERS = {}   # 계측: 이번 브리핑이 실은 층별 내용(키·id 만) — build 가 채우고 main 이 기록한다
+
+
+def _note_layers(text: str, b: dict) -> None:
+    """브리핑 본문에 실제로 실린 L2 fact_key·L1 미결 id 를 적는다(예산으로 잘린 뒤의 본문 기준). 실패해도 브리핑은 그대로."""
+    try:
+        LAYERS.clear()
+        state_keys = [str(i.get('fact_key')) for i in b.get('items', []) if i.get('section') == 'state']
+        loop_ids = [str(i.get('loop_id')) for i in b.get('items', []) if i.get('section') == 'track']
+        LAYERS['l2_keys'] = [k for k in state_keys if ('  · %s = ' % k) in text]
+        LAYERS['l2_total'] = len(state_keys)
+        LAYERS['l1_ids'] = [i for i in loop_ids if ('  · [%s] ' % i) in text]
+        LAYERS['l1_total'] = len(loop_ids)
+    except Exception:  # noqa: BLE001
+        LAYERS.clear()
+
+
 def build(cwd: str):
     import sb_config  # noqa: F401  (경로 기본값 확인용)
     from sb_scope import resolve_scope_id, loop_matches_scope
 
     scope_id, method, _ = resolve_scope_id(cwd)
     out, shown, omitted, used_briefing = [], 0, 0, False
+    LAYERS.clear()
     if scope_id and os.environ.get('SB_STATE_BRIEFING', '1') == '1':
         try:
             import sb_briefing
@@ -38,6 +60,7 @@ def build(cwd: str):
                 out.append(b['text'])
             omitted = b.get('omitted', 0)
             used_briefing = True
+            _note_layers(out[0] if out else '', b)
         except Exception:
             used_briefing = False
     if scope_id and not used_briefing:
@@ -54,8 +77,11 @@ def build(cwd: str):
                 and loop_matches_scope(l.get('project'), scope_id)]
         mine.sort(key=lambda l: ({'high': 0, 'medium': 1, 'low': 2}.get(l.get('value'), 3),
                                  not l.get('next_review'), l.get('next_review') or '', l['id']))
+        total = len(mine)
         omitted, mine = max(0, len(mine) - 3), mine[:3]
         shown = len(mine)
+        LAYERS.clear()
+        LAYERS.update(l2_keys=[], l2_total=0, l1_ids=[str(l.get('id')) for l in mine], l1_total=total)
         if mine:
             out.append('📌 이 scope(%s) 미결 %d건:' % (scope_id, len(mine)))
             for l in mine:
@@ -251,6 +277,22 @@ def rules_lines(scope_id: str) -> list:
     return out
 
 
+def layer_fields(rules: list, corr: list) -> dict:
+    """주입량 기록에 붙일 층별 내용(키·id·건수만 — 값·본문 없음). 꺼져 있거나 실패하면 빈 dict."""
+    if os.environ.get('SB_RECALL_TRACE', '1') == '0':
+        return {}
+    try:
+        import re
+        shown = sum(1 for l in rules[1:] if not l.startswith('  · …외 '))
+        more = re.match(r'\s*· …외 (\d+)건', rules[-1]) if len(rules) > 1 else None
+        return {'l2_keys': list(LAYERS.get('l2_keys', [])), 'l2_total': LAYERS.get('l2_total', 0),
+                'l1_ids': list(LAYERS.get('l1_ids', [])), 'l1_total': LAYERS.get('l1_total', 0),
+                'l3_titles': shown, 'l3_total': shown + (int(more.group(1)) if more else 0),
+                'corrections': max(0, len(corr) - 1)}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def emit(harness: str, text: str) -> str:
     payload = {'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': text}}
     if harness == 'claude':
@@ -331,7 +373,8 @@ def main() -> None:
                 'ts': _dt.datetime.now(_dt.timezone.utc).isoformat(timespec='seconds'),
                 'harness': args.harness, 'scope_id': scope_id, 'scope_method': method,
                 'context_chars': len(text), 'items': shown, 'omitted': omitted,
-                'briefing': int(used), 'rules': sum(1 for l in rules[1:] if not l.startswith('  · …외 '))}, ensure_ascii=False) + '\n')
+                'briefing': int(used), 'rules': sum(1 for l in rules[1:] if not l.startswith('  · …외 ')),
+                **layer_fields(rules, corr)}, ensure_ascii=False) + '\n')
     except Exception:
         pass
 
