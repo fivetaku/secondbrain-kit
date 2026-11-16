@@ -269,6 +269,20 @@ def _tokens(s: str):
     return {t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}|[가-힣]{2,}", s or "")}
 
 
+ORDER = os.environ.get("SB_RECALL_ORDER", "relevance")   # relevance | date(옛 동작)
+
+
+def memory_project(cwd: str) -> str:
+    """claude-mem project 이름 — 하위 폴더 세션도 워크스페이스 루트 이름으로(SB_RECALL_ROOT_PROJECT=0 이면 옛 동작)."""
+    if os.environ.get("SB_RECALL_ROOT_PROJECT", "1") != "0":
+        try:
+            import sb_scope
+            return sb_scope.memory_project(cwd)
+        except Exception:
+            pass
+    return os.path.basename(os.path.normpath(cwd))
+
+
 def refine(items, prompt: str, project: str):
     drop = superseded_ids()
     want_brief = bool(BRIEF_PROMPT.search(prompt))
@@ -283,8 +297,12 @@ def refine(items, prompt: str, project: str):
         if project and proj and proj != project and len(ptoks & _tokens(it.get("title", ""))) < CROSS_MIN_SHARED:
             continue
         out.append(it)
-    # 같은 주제면 최신판이 먼저 — 상위 N건만 요지가 붙으므로 낡은 판이 요지를 차지하지 않게(2026-10-05)
-    out.sort(key=lambda it: (bool(project) and it.get("project") == project, it.get("_d", "")), reverse=True)
+    if ORDER == "date":   # 옛 동작: 현재 프로젝트 먼저, 그 안에서 날짜 최신순
+        out.sort(key=lambda it: (bool(project) and it.get("project") == project, it.get("_d", "")), reverse=True)
+    else:
+        # 관련도 순서(서버 순위)를 지키고 현재 프로젝트만 앞으로(안정 정렬). 날짜순 재정렬은 관련 없는 최신 기록을
+        # 상위 3건으로 올렸다 — 끝단 평가 업무 질의 120개 정답@3 0.17 → 0.47(2026-11-16). 낡은 판은 superseded 로 이미 빠진다.
+        out.sort(key=lambda it: not (bool(project) and it.get("project") == project))
     return out
 
 
@@ -430,7 +448,7 @@ def main():
         emit(corr)
         return
     # claude-mem 의 project 는 cwd 폴더 이름이다(sb_scope id 와 다른 이름공간 — 의도된 분리).
-    project = os.path.basename(os.path.normpath(str(raw.get("cwd") or ""))) if raw.get("cwd") else ""
+    project = memory_project(str(raw.get("cwd") or "")) if raw.get("cwd") else ""
     state_path = os.path.join(STATE_DIR, re.sub(r"[^\w-]", "_", sid) + ".json")
     if not os.path.exists(state_path):   # 새 세션일 때만: 오래된 세션 상태 파일 정리
         cutoff = time.time() - STATE_TTL_DAYS * 86400

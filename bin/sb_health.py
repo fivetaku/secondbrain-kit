@@ -455,14 +455,21 @@ def check_recall(db) -> Dict[str, Any]:
         return {'ok': True, 'msg': '', 'skipped': 'no sample'}
     oid, proj, title = sample
     import urllib.parse
-    url = sb_recalld.base_url() + '/recall?' + urllib.parse.urlencode({'q': title, 'project': proj or '', 'limit': '8'})
-    try:
-        with urllib.request.urlopen(url, timeout=5) as r:
-            got = [it.get('id') for it in json.loads(r.read().decode('utf-8')).get('items', [])]
-    except Exception as e:  # noqa: BLE001
-        return {'ok': False, 'msg': '회수 질의 실패: {}'.format(e)[:120], 'fix': 'recalld'}
+    # limit 20: 같은 세션에서 제목이 비슷한 기록이 여러 건 쌓이면 표본이 8위 밖으로 밀려 '색인 고장' 오경보가 났다
+    # (2026-11-16: #8199가 비슷한 Chroma 잠금 기록 11건 뒤 12위). 이 시험은 순위가 아니라 '찾히는가'를 본다.
+    url = sb_recalld.base_url() + '/recall?' + urllib.parse.urlencode({'q': title, 'project': proj or '', 'limit': '20'})
+    got, err, slow = None, None, False
+    for timeout in (5, 15):   # 한 번 더: 부하·콜드부팅으로 5초를 넘긴 것만으로 '실패' 경고를 띄우지 않는다
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                got = [it.get('id') for it in json.loads(r.read().decode('utf-8')).get('items', [])]
+            break
+        except Exception as e:  # noqa: BLE001
+            err, slow = e, True
+    if got is None:
+        return {'ok': False, 'msg': '회수 질의 실패: {}'.format(err)[:120], 'fix': 'recalld'}
     ok = oid in got
-    return {'ok': ok, 'sample_id': oid, 'returned': got[:8],
+    return {'ok': ok, 'sample_id': oid, 'returned': got[:8], 'slow': slow,
             'msg': '' if ok else '회수 자가 시험 실패 — 최근 기록 #{}이 제목으로도 안 나옴(색인·필터 점검)'.format(oid),
             'fix': None if ok else 'ko'}
 

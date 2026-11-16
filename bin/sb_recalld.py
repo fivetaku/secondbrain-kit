@@ -505,7 +505,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop'))
     ap.add_argument('text', nargs='?', default='')
-    ap.add_argument('--project', help='기본: 현재 폴더 이름(claude-mem project)')
+    ap.add_argument('--project', help='기본: 워크스페이스 루트 폴더 이름(claude-mem project)')
     ap.add_argument('--global', dest='glob', action='store_true')
     ap.add_argument('--limit', type=int, default=8)
     ap.add_argument('--json', action='store_true')
@@ -513,7 +513,15 @@ def main():
     ap.add_argument('--idle-hours', type=float, default=float(os.environ.get('SB_RECALLD_IDLE_HOURS', '6')))
     a = ap.parse_args()
     if a.cmd == 'query':
-        project = '' if a.glob else (a.project or os.path.basename(os.path.normpath(os.getcwd())))
+        if a.glob:
+            project = ''
+        elif a.project:
+            project = a.project
+        elif os.environ.get('SB_RECALL_ROOT_PROJECT', '1') != '0':   # 하위 폴더에서도 워크스페이스 루트 이름으로
+            import sb_scope
+            project = sb_scope.memory_project(os.getcwd())
+        else:
+            project = os.path.basename(os.path.normpath(os.getcwd()))
         return query(a.text, project, a.limit, a.json, a.port)
     if a.cmd == 'stop':
         try:

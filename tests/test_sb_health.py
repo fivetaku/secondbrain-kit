@@ -313,6 +313,24 @@ class RecallSelfTestTests(unittest.TestCase):
         self.assertFalse(bad['ok'])
         self.assertIn('#10', bad['msg'])
 
+    def test_one_timeout_is_retried_not_reported(self) -> None:
+        import io
+        import sb_recalld
+        con = self.db([(10, 'work', '거래처 단가 계약 회신 정리 완료', 1_000_000)])
+        ok = io.BytesIO(json.dumps({'items': [{'id': 10}]}).encode('utf-8'))
+        with patch.object(sb_recalld, 'is_up', return_value=True),                 patch.object(sb_recalld, 'superseded_ids', return_value=set()),                 patch.object(sb_health.urllib.request, 'urlopen', side_effect=[TimeoutError('timed out'), ok]):
+            r = sb_health.check_recall(con)
+        self.assertTrue(r['ok'])
+        self.assertTrue(r['slow'])
+
+    def test_two_timeouts_fail(self) -> None:
+        import sb_recalld
+        con = self.db([(10, 'work', '거래처 단가 계약 회신 정리 완료', 1_000_000)])
+        with patch.object(sb_recalld, 'is_up', return_value=True),                 patch.object(sb_recalld, 'superseded_ids', return_value=set()),                 patch.object(sb_health.urllib.request, 'urlopen', side_effect=TimeoutError('timed out')):
+            r = sb_health.check_recall(con)
+        self.assertFalse(r['ok'])
+        self.assertEqual(r['fix'], 'recalld')
+
     def test_usage_counts_recent_events_only(self) -> None:
         with tempfile.TemporaryDirectory() as home:
             logs = Path(home) / 'logs'
