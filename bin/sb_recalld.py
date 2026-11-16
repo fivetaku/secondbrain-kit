@@ -468,7 +468,7 @@ class Engine:
 
     def _hybrid(self, query, lexical, used=None):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
-        used(dict)를 주면 재순위기가 실제로 순서를 바꿨는지(rerank)를 적어 준다 — 계측용, 결과는 같다."""
+        used(dict)를 주면 재순위기가 순서를 돌려줬는지(rerank — 실패·미적재면 False, 순서가 실제로 달라졌는지는 아님)를 적어 준다 — 계측용, 결과는 같다."""
         vec = self.vectors.search(query, CANDIDATES) if self.vectors else None
         if not vec:
             return None

@@ -29,11 +29,21 @@ def run_hook(script, payload, env_extra=None):
 class _GateHarness:
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.env = {'SB_RECALL_GATE_DIR': self.tmp.name}
+        # 2026-11-17: SB_HOME 을 주지 않으면 게이트가 판정 기록을 실제 홈(~/.secondbrain/logs/recall-gate.jsonl)에 쓴다
+        # (전체 실행 1회에 6~7줄 — sb health 의 게이트 판정 수가 시험 줄로 부푼다). 기록도 임시 홈으로 보낸다.
+        self.sbhome = tempfile.TemporaryDirectory()
+        self.env = {'SB_RECALL_GATE_DIR': self.tmp.name, 'SB_HOME': self.sbhome.name}
         self.sid = 'test-%d' % time.time_ns()
 
     def tearDown(self):
         self.tmp.cleanup()
+        self.sbhome.cleanup()
+
+    def gate_rows(self):
+        log = Path(self.sbhome.name) / 'logs' / 'recall-gate.jsonl'
+        if not log.exists():
+            return []
+        return [json.loads(x) for x in log.read_text(encoding='utf-8').splitlines() if x.strip()]
 
     def needs(self):
         import hashlib
@@ -74,6 +84,13 @@ class RecallGateTest(_GateHarness, unittest.TestCase):
         out = self.gate(hook_event_name='Stop', stop_hook_active=False)
         self.assertEqual(out['decision'], 'block')
         self.assertIsNone(self.gate(hook_event_name='Stop', stop_hook_active=False))  # 프롬프트당 1회
+
+    def test_gate_decision_log_goes_to_isolated_home(self):
+        # 판정 기록은 시험이 준 SB_HOME 아래에만 남는다(실제 홈 기록을 건드리지 않는다)
+        self.needs()
+        self.assertEqual(self.gate(hook_event_name='Stop', stop_hook_active=False)['decision'], 'block')
+        rows = self.gate_rows()
+        self.assertEqual([r.get('decision') for r in rows], ['block'])
 
     def test_stop_passes_when_stop_hook_active(self):
         self.needs()

@@ -91,7 +91,10 @@ class Schema15Tests(unittest.TestCase):
         self.assertTrue(info['readable'])
         self.assertEqual(info['max_id'], 3)
         self.assertIn('/tmp/fake/demo', [s['cwd'] for s in info['sessions']])
-        self.assertEqual(sb_sources.stage3(seed=1, n=3, db=self.db)['stage'], 3)
+        # 2026-11-17: stage3 는 표본 파일(logs/setup-3-sample-<seed>.json)을 SB_HOME 에 쓴다 — 실제 홈 파일을 덮어쓰지 않게 임시 홈에서 돌린다
+        with tempfile.TemporaryDirectory() as sbhome, mock.patch.dict(os.environ, {'SB_HOME': sbhome}):
+            self.assertEqual(sb_sources.stage3(seed=1, n=3, db=self.db)['stage'], 3)
+            self.assertTrue((Path(sbhome) / 'logs' / 'setup-3-sample-1.json').exists())
         self.assertIn(('demo', consolidate.iso_week(_iso(self.old))), consolidate.list_targets(db_path=self.db, since_days=14))
         self.assertTrue(sb_memory.already_saved('k0', db_path=self.db))
 
