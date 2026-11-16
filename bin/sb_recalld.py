@@ -376,12 +376,16 @@ class Engine:
                     if self.n_docs >= 50 else matched)   # 기록이 적으면 빈도 비율이 무의미
             cov = matched / len(counted)
         gate = gate_pass(matched, cov, rare)
-        intent = None
+        intent, would_block = None, False
         if gate and clf and emb is not None:   # 단어는 겹쳐도 '일 질문'이 아니면(일반 지식·일상 질문) 주입하지 않는다
             try:
                 import sb_intent
                 intent = round(sb_intent.score(clf, emb), 3)
-                gate = intent >= clf['threshold']
+                would_block = intent < clf['threshold']
+                # 기본은 관찰(shadow): 점수와 '막았을지'만 기록하고 주입은 그대로. enforce 일 때만 실제로 막는다.
+                # 근거: 끝단 평가에서 무관 주입 0.28→0.03 대신 업무 정답@3 −0.025 — 실사용 로그로 확인한 뒤 켠다(2026-11-16).
+                if os.environ.get('SB_RECALLD_INTENT_MODE', 'shadow') == 'enforce':
+                    gate = not would_block
             except Exception:  # noqa: BLE001 — 판정기 오류는 기존 문턱 결과를 그대로 둔다
                 intent = None
         items = []
@@ -391,7 +395,7 @@ class Engine:
                           'title': m.get('title', ''), 'date': m.get('date', '')})
         g = {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}
         if intent is not None:
-            g['intent'] = intent
+            g['intent'], g['intent_block'] = intent, would_block
         return {'items': items, 'gate': g, 'tokens': toks}
 
     def _hybrid(self, query, lexical, emb=None):
