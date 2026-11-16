@@ -35,7 +35,7 @@ ROUTES = {
 
 
 def _default_project(cwd):
-    """claude-mem 규칙(cwd 폴더 이름). 단 ~/.claude/projects/<slug>/memory 에서 실행하면 'memory' 가 되던 문제를
+    """claude-mem project 이름 — 워크스페이스 루트(sb_scope.memory_project, 회수와 같은 규칙). 단 ~/.claude/projects/<slug>/memory 에서 실행하면 'memory' 가 되던 문제를
     슬러그→프로젝트 매핑(automemory_project_map.json)으로 바로잡는다."""
     path = os.path.normpath(cwd)
     if os.path.basename(path) == 'memory' and os.path.basename(os.path.dirname(os.path.dirname(path))) == 'projects':
@@ -43,6 +43,12 @@ def _default_project(cwd):
             import sync_automemory
             name = sync_automemory.project_from_slug(os.path.basename(os.path.dirname(path)))
             return sync_automemory.project_map().get(name, name)
+        except Exception:  # noqa: BLE001
+            pass
+    if os.environ.get('SB_RECALL_ROOT_PROJECT', '1') != '0':   # 회수와 같은 기준: 하위 폴더도 워크스페이스 루트 이름으로
+        try:
+            import sb_scope
+            return sb_scope.memory_project(path)
         except Exception:  # noqa: BLE001
             pass
     return os.path.basename(path)
@@ -56,7 +62,7 @@ def _save(argv):
     ap = argparse.ArgumentParser(prog='sb save')
     ap.add_argument('--title', required=True)
     ap.add_argument('--text', required=True)
-    ap.add_argument('--project', help='claude-mem project (기본: 현재 폴더 이름)')
+    ap.add_argument('--project', help='claude-mem project (기본: 워크스페이스 루트 폴더 이름)')
     ap.add_argument('--kind', default='manual')
     a = ap.parse_args(argv)
     project = a.project or _default_project(os.getcwd())

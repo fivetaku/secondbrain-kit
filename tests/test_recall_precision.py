@@ -120,6 +120,16 @@ class SaveGuardTests(unittest.TestCase):
             self.assertEqual(sb._default_project(path), 'work')
         self.assertEqual(sb._default_project(os.path.join('C:' + os.sep, 'w', 'work')), 'work')
 
+    def test_default_project_uses_workspace_root(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'demo-ws'
+            sub = ws / '60-work'
+            sub.mkdir(parents=True)
+            (ws / 'CLAUDE.md').write_text('x', encoding='utf-8')
+            self.assertEqual(sb._default_project(str(sub)), 'demo-ws')
+
 
 class RelabelHygieneTests(unittest.TestCase):
     def test_prune_keeps_newest_relabel_backups_only(self) -> None:
