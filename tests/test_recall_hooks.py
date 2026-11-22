@@ -442,3 +442,92 @@ class StopGateScopeTest(unittest.TestCase):
 
     def test_period_question_sets_marker(self):
         self.assertTrue(self._run('이번달에 한 거 정리해줘'))
+
+
+class RecallDeliveryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(KIT / 'hooks'))
+        import sb_recall
+        cls.sb_recall = sb_recall
+
+    @staticmethod
+    def items(count=2):
+        return [
+            {'id': i, 'date': f'11-{15 - i:02d}', '_d': f'2026-11-{15 - i:02d}',
+             'project': 'kit' if i == 1 else 'other', 'title': f'title-{i}'}
+            for i in range(1, count + 1)
+        ]
+
+    def make_db(self, rows):
+        tmp = tempfile.TemporaryDirectory()
+        db = Path(tmp.name) / 'claude-mem.db'
+        with sqlite3.connect(db) as conn:
+            conn.execute('CREATE TABLE observations (id INTEGER PRIMARY KEY, facts TEXT, narrative TEXT, text TEXT)')
+            conn.executemany('INSERT INTO observations VALUES (?, ?, ?, ?)', rows)
+            conn.commit()
+        return tmp, db
+
+    def render(self, items, project='kit', env=None):
+        with mock.patch.dict(os.environ, env or {}, clear=False):
+            return self.sb_recall.render_context(items, project)
+
+    def test_flag_off_is_byte_identical_to_current_title_renderer(self):
+        items = self.items()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(self.sb_recall, '_bodies', return_value={}):
+            rendered = self.sb_recall.render_context(items, 'kit')
+        self.assertEqual(
+            rendered,
+            '[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록(제목만). 실제로 관련 있으면 '
+            'get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n'
+            '- #1 11-14 kit · title-1\n'
+            '- #2 11-13 other · title-2',
+        )
+
+    def test_excerpt_format_facts_and_narrative_fallback(self):
+        tmp, db = self.make_db([
+            (1, json.dumps(['fact one', 'fact  two']), 'ignored narrative', ''),
+            (2, json.dumps([]), 'narrative\nwith   whitespace', ''),
+        ])
+        try:
+            items = self.items()
+            with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db', return_value=str(db)):
+                rendered = self.render(items, env={'SB_RECALL_DELIVERY': 'excerpt'})
+            self.assertEqual(
+                rendered,
+                '[세컨브레인 회수] 관련 있을 수 있는 과거 기록 발췌(참고용). 현재 작업과 맞지 않거나 오래된 내용이면 '
+                '무시한다. 더 필요하면 get_observations([ID]).\n'
+                '[kit·2026-11-14·#1] fact one / fact two\n'
+                '[other (다른 프로젝트)·2026-11-13·#2] narrative with whitespace',
+            )
+        finally:
+            tmp.cleanup()
+
+    def test_excerpt_limits_each_item_to_300_and_body_to_900(self):
+        long_text = 'a ' * 250
+        rows = [(i, json.dumps([]), long_text, '') for i in range(1, 5)]
+        tmp, db = self.make_db(rows)
+        try:
+            with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db', return_value=str(db)):
+                rendered = self.render(self.items(4), env={'SB_RECALL_DELIVERY': 'excerpt'})
+            header, body = rendered.split('\n', 1)
+            lines = body.splitlines()
+            self.assertEqual(header, '[세컨브레인 회수] 관련 있을 수 있는 과거 기록 발췌(참고용). 현재 작업과 맞지 않거나 오래된 내용이면 무시한다. 더 필요하면 get_observations([ID]).')
+            self.assertLessEqual(len(body), 900)
+            self.assertLess(len(lines), 4)
+            for line in lines:
+                self.assertLessEqual(len(line.split('] ', 1)[1]), 300)
+        finally:
+            tmp.cleanup()
+
+    def test_excerpt_with_no_items_renders_nothing(self):
+        self.assertEqual(self.render([], env={'SB_RECALL_DELIVERY': 'excerpt'}), '')
+
+    def test_excerpt_db_error_falls_back_to_title_format(self):
+        items = self.items()
+        with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db',
+                                return_value='/path/that/does/not/exist/claude-mem.db'), \
+                mock.patch.dict(os.environ, {'SB_RECALL_DELIVERY': 'excerpt'}, clear=False), \
+                mock.patch.object(self.sb_recall, '_bodies', return_value={}):
+            rendered = self.sb_recall.render_context(items, 'kit')
+        self.assertTrue(rendered.startswith('[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록(제목만).'))

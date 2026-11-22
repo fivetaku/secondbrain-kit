@@ -221,6 +221,78 @@ def _bodies(ids):
     return out
 
 
+EXCERPT_HEADER = ("[세컨브레인 회수] 관련 있을 수 있는 과거 기록 발췌(참고용). 현재 작업과 맞지 않거나 오래된 "
+                  "내용이면 무시한다. 더 필요하면 get_observations([ID]).")
+EXCERPT_ITEM_CHARS = 300
+EXCERPT_BODY_CHARS = 900
+
+
+def _title_context(fresh):
+    """Render the existing title delivery without changing its output."""
+    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}" for it in fresh]
+    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
+    if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
+        lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
+    body = "\n".join(lines)
+    while len(body) > MAX_CHARS + BODY_CHARS * BODIES and len(lines) > 1:
+        lines.pop(); body = "\n".join(lines)
+    return (("[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록"
+             + ("(상위 %d건은 요지 포함)" % len(bodies) if bodies else "(제목만)")
+             + ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n" + body)
+            if fresh else "")
+
+
+def _excerpt_bodies(ids):
+    if not ids:
+        return {}
+    db = sb_config.claude_mem_db()
+    with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1) as con:
+        rows = con.execute(
+            f"SELECT id, facts, narrative FROM observations WHERE id IN ({','.join('?' * len(ids))})",
+            ids).fetchall()
+    out = {}
+    for oid, facts, narrative in rows:
+        src = ""
+        try:
+            values = json.loads(facts) if facts else None
+            if isinstance(values, list) and values and all(isinstance(value, str) for value in values):
+                src = " / ".join(values)
+        except (TypeError, ValueError):
+            pass
+        if not src:
+            src = narrative or ""
+        src = re.sub(r"\s+", " ", src).strip()
+        out[oid] = src[:EXCERPT_ITEM_CHARS]
+    if len(out) != len(ids):
+        raise LookupError("excerpt observation missing")
+    return out
+
+
+def _excerpt_context(fresh, project):
+    excerpts = _excerpt_bodies([it["id"] for it in fresh])
+    lines = []
+    for it in fresh:
+        item_project = it.get("project", "")
+        project_label = item_project
+        if item_project != project:
+            project_label += " (다른 프로젝트)"
+        date = it.get("_d") or it.get("date", "")
+        line = f"[{project_label}·{date}·#{it['id']}] {excerpts[it['id']]}"
+        if len("\n".join(lines + [line])) > EXCERPT_BODY_CHARS:
+            break
+        lines.append(line)
+    return EXCERPT_HEADER + ("\n" + "\n".join(lines) if lines else "")
+
+
+def render_context(fresh, project):
+    if fresh and os.environ.get("SB_RECALL_DELIVERY") == "excerpt":
+        try:
+            return _excerpt_context(fresh, project)
+        except Exception:
+            pass
+    return _title_context(fresh)
+
+
 # 검색 백엔드: worker(claude-mem 의미검색, 문턱 없음) | recalld(상주 형태소 색인 + 문턱)
 BACKEND = os.environ.get("SB_RECALL_BACKEND", "recalld")
 # recalld 응답 대기(초). 2026-10-20 재순위기가 켜진 뒤 질의당 0.4~0.9초가 실측돼 1.5초면 느린 PC에서 버려졌다 → 3초.
@@ -547,16 +619,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     if not fresh and not hint:
         emit(corr)
         return
-    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}" for it in fresh]
-    bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
-    if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
-        lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
-    body = "\n".join(lines)
-    while len(body) > MAX_CHARS + BODY_CHARS * BODIES and len(lines) > 1:
-        lines.pop(); body = "\n".join(lines)
-    ctx = ("[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록"
-           + ("(상위 %d건은 요지 포함)" % len(bodies) if bodies else "(제목만)")
-           + ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n" + body) if fresh else ""
+    ctx = render_context(fresh, project)
     if hint:
         ctx = (ctx + "\n" + hint).strip()
     if corr:
