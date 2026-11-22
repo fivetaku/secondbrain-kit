@@ -301,6 +301,39 @@ class RecalldTimeoutTest(unittest.TestCase):
             self.assertEqual(self.timeout_used(bad), 5.0, bad)
 
 
+class RecallHookClientTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(KIT / 'hooks'))
+        import sb_recall
+        cls.sb_recall = sb_recall
+
+    def test_detect_client_prefers_harness_markers_then_transcript_shape(self):
+        with mock.patch.dict(os.environ, {'CLAUDE_MEM_CODEX_HOOK': '1', 'OMO_NATIVE': '1',
+                                          'CLAUDECODE': '1'}, clear=True):
+            self.assertEqual(self.sb_recall.detect_client({}), 'codex')
+        with mock.patch.dict(os.environ, {'OMO_NATIVE': '1', 'CLAUDECODE': '1'}, clear=True):
+            self.assertEqual(self.sb_recall.detect_client({}), 'omo')
+        with mock.patch.dict(os.environ, {'CLAUDECODE': '1'}, clear=True):
+            self.assertEqual(self.sb_recall.detect_client({}), 'claude-code')
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.sb_recall.detect_client({'transcript_path': '/home/demo/.codex/sessions/x.jsonl'}), 'codex')
+            self.assertEqual(self.sb_recall.detect_client({'transcript_path': '/home/demo/.omo/agent/sessions/x.jsonl'}), 'omo')
+            self.assertEqual(self.sb_recall.detect_client(
+                {'transcript_path': '/home/demo/proj/.omo/senpi-task/children/st_1/sessions/st_1/x.jsonl'}), 'omo')
+            self.assertEqual(self.sb_recall.detect_client({'transcript_path': '/home/demo/.claude/projects/x.jsonl'}), 'claude-code')
+            self.assertEqual(self.sb_recall.detect_client({}), 'unknown')
+
+    def test_recall_log_has_client_and_arm_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'recall.jsonl'
+            with mock.patch.object(self.sb_recall.sb_config, 'sb_path', return_value=str(path)):
+                self.sb_recall.recall_log({'client': 'omo', 'arm': 'keyword', 'ids': []})
+            record = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(record['client'], 'omo')
+            self.assertEqual(record['arm'], 'keyword')
+
+
 class RecallPromptTest(unittest.TestCase):
     def test_time_pattern(self):
         sys.path.insert(0, str(KIT / 'hooks'))

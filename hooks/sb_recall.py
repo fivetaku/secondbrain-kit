@@ -45,6 +45,29 @@ SKIP_PREFIXES = tuple(x for x in os.environ.get("SB_RECALL_SKIP_PREFIXES", "").s
 SHORT_CMDS = re.compile(r"^(ㄱ+|ㄴ+|ㅇ+|ok|okay|yes|no|응|네|아니|계속|진행|진행해|진행시켜라?|해줘|해|고고|다시|취소|중단|멈춰|스톱|stop|continue|go)[.!~ ]*$", re.I)
 
 
+def detect_client(raw_stdin_json):
+    """Harness markers first, then transcript path shape; unknown otherwise."""
+    if os.environ.get("CLAUDE_MEM_CODEX_HOOK") == "1":
+        return "codex"
+    if any(os.environ.get(name) for name in (
+        "OMO_NATIVE", "OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR",
+    )):
+        return "omo"
+    if os.environ.get("CLAUDECODE") == "1":
+        return "claude-code"
+    transcript_path = str(raw_stdin_json.get("transcript_path") or raw_stdin_json.get("transcriptPath") or "")
+    transcript_path = transcript_path.replace("\\", "/")
+    if "/.codex/sessions/" in transcript_path:
+        return "codex"
+    if any(marker in transcript_path for marker in (
+        "/.omo/agent/sessions/", "/.senpi/agent/sessions/", "/.pi/agent/sessions/", "/.omo/senpi-task/",
+    )):
+        return "omo"
+    if "/.claude/projects/" in transcript_path:
+        return "claude-code"
+    return "unknown"
+
+
 def claude_mem_project(session_id: str, cwd: str) -> str:
     fallback = os.path.basename(os.path.normpath(cwd)) if cwd else ""
     try:
@@ -325,7 +348,8 @@ def recall_log(event: dict) -> None:
         path = Path(sb_config.sb_path("logs", "recall.jsonl"))
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as sink:
-            sink.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **event}, ensure_ascii=False) + "\n")
+            sink.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "client": "unknown",
+                                   "arm": "keyword", **event}, ensure_ascii=False) + "\n")
     except Exception:  # noqa: BLE001
         pass
 
@@ -485,6 +509,7 @@ def main():
 
 
 def _main_locked(raw, prompt, sid, project, state_path, corr):
+    client = detect_client(raw)
     ph = prompt_hash(prompt)
     try:
         st = json.load(open(state_path, encoding="utf-8")); seen = set(st.get("ids", []))
@@ -506,6 +531,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,
+                        "client": client, "arm": "keyword",
                         "ms": int((time.time() - t0) * 1000)})
             sys.stderr.write(f"sb-recall: recall unavailable ({type(exc).__name__})\n")
             emit("\n\n".join(x for x in (corr, FAIL_NOTICE) if x))
@@ -516,7 +542,8 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
                 "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
                 "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
-                "kept": [it["id"] for it in items], "max": MAX_ITEMS})
+                "kept": [it["id"] for it in items], "max": MAX_ITEMS,
+                "client": client, "arm": "keyword"})
     if not fresh and not hint:
         emit(corr)
         return
