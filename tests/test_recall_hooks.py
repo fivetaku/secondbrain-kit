@@ -255,7 +255,7 @@ class RecallRunTest(_GateHarness, unittest.TestCase):
 
 
 class RecalldTimeoutTest(unittest.TestCase):
-    """2026-11-22 긴 질의(최대 2000자)를 보내면서 recalld 대기 기본 5초, SB_RECALLD_TIMEOUT 으로 조정."""
+    """recalld 대기 기본 5초(SB_RECALLD_TIMEOUT), 질의는 앞 300자(SB_RECALL_QUERY_CHARS)."""
 
     def request(self, value, prompt='배포 스크립트 고쳐줘'):
         import io
@@ -290,8 +290,8 @@ class RecalldTimeoutTest(unittest.TestCase):
     def test_default_is_five_seconds(self):
         self.assertEqual(self.timeout_used(None), 5.0)
 
-    def test_long_prompt_query_keeps_2000_chars(self):
-        self.assertEqual(len(self.request(None, '가' * 2500)['q']), 2000)
+    def test_long_prompt_query_is_cut_to_300_chars(self):
+        self.assertEqual(len(self.request(None, '가' * 2500)['q']), 300)
 
     def test_env_override(self):
         self.assertEqual(self.timeout_used('0.8'), 0.8)

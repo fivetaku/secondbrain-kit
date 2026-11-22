@@ -51,7 +51,7 @@ MASKS = [
                 + r'\d[\d,]{5,}\d(?![\d.-])'), '<num>'),
 ]
 RECALL_LIMIT = 6
-QUERY_CHARS = int(os.environ.get('SB_RECALL_QUERY_CHARS', '2000'))   # 2026-11-22: 300→2000, hooks/sb_recall.py와 같은 기준
+QUERY_CHARS = int(os.environ.get('SB_RECALL_QUERY_CHARS', '300'))   # hooks/sb_recall.py와 같은 기준
 RECALLD_TIMEOUT = float(os.environ.get('SB_RECALLD_TIMEOUT', '5'))
 # sb_search --mode 가 층 저장소를 아직 안 만든 새 사용자에게 내는 unavailable 경고 코드(상태층 DB·미결 원장·규칙 폴더 없음).
 # 이것만이면 '조회 실패'가 아니라 '없음'이다. 상태층 테이블 없음·잠금 오류 같은 그 밖의 unavailable 은 실패로 둔다
