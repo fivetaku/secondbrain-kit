@@ -351,6 +351,8 @@ def enrich(items, content_session_id: str):
             f"SELECT id, substr(created_at,1,10), project, created_at_epoch, metadata FROM observations WHERE id IN ({','.join('?'*len(ids))})", ids)}
         con.close()
     except Exception:
+        for it in items:   # DB를 못 읽어도 렌더가 date 키에서 터져 주입이 통째로 사라지지 않게
+            it.setdefault("date", ""); it.setdefault("_d", "")
         return items
     cutoff = (time.time() - FRESH_MINUTES * 60) * 1000
     out = []

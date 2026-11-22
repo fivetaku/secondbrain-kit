@@ -520,6 +520,15 @@ class RecallDeliveryTest(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_unreadable_memory_db_still_renders_titles(self):
+        items = [{'id': 7, 'title': 'title-7', 'project': 'kit', 'score': 1.0}]
+        with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db',
+                               return_value='/path/that/does/not/exist/claude-mem.db'):
+            enriched = self.sb_recall.enrich(items, 'sid')
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(self.sb_recall, '_bodies', return_value={}):
+            rendered = self.sb_recall.render_context(enriched, 'kit')
+        self.assertIn('- #7  kit · title-7', rendered)
+
     def test_excerpt_with_no_items_renders_nothing(self):
         self.assertEqual(self.render([], env={'SB_RECALL_DELIVERY': 'excerpt'}), '')
 
