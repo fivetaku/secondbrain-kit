@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent
@@ -252,9 +253,9 @@ class RecallRunTest(_GateHarness, unittest.TestCase):
 
 
 class RecalldTimeoutTest(unittest.TestCase):
-    """2026-10-20 재순위기 도입 뒤 질의당 0.4~0.9초 — recalld 대기 기본 3초, SB_RECALLD_TIMEOUT 으로 조정."""
+    """2026-11-22 긴 질의(최대 2000자)를 보내면서 recalld 대기 기본 5초, SB_RECALLD_TIMEOUT 으로 조정."""
 
-    def timeout_used(self, value):
+    def request(self, value, prompt='배포 스크립트 고쳐줘'):
         import io
         from unittest import mock
         sys.path.insert(0, str(KIT / 'hooks'))
@@ -271,24 +272,31 @@ class RecalldTimeoutTest(unittest.TestCase):
 
         def fake(url, timeout=None):
             seen['timeout'] = timeout
+            seen['q'] = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0]
             return Resp(json.dumps({'db': sb_recalld.db_path(), 'gate': {'pass': False}, 'items': []}).encode('utf-8'))
 
         with mock.patch.dict(os.environ, {}), mock.patch.object(sb_recall.urllib.request, 'urlopen', fake):
             os.environ.pop('SB_RECALLD_TIMEOUT', None)
             if value is not None:
                 os.environ['SB_RECALLD_TIMEOUT'] = value
-            self.assertEqual(sb_recall.recalld_search('배포 스크립트 고쳐줘', 'p'), [])
-        return seen['timeout']
+            self.assertEqual(sb_recall.recalld_search(prompt, 'p'), [])
+        return seen
 
-    def test_default_is_three_seconds(self):
-        self.assertEqual(self.timeout_used(None), 3.0)
+    def timeout_used(self, value):
+        return self.request(value)['timeout']
+
+    def test_default_is_five_seconds(self):
+        self.assertEqual(self.timeout_used(None), 5.0)
+
+    def test_long_prompt_query_keeps_2000_chars(self):
+        self.assertEqual(len(self.request(None, '가' * 2500)['q']), 2000)
 
     def test_env_override(self):
         self.assertEqual(self.timeout_used('0.8'), 0.8)
 
     def test_invalid_env_falls_back(self):
         for bad in ('abc', '0', '-1', ''):
-            self.assertEqual(self.timeout_used(bad), 3.0, bad)
+            self.assertEqual(self.timeout_used(bad), 5.0, bad)
 
 
 class RecallPromptTest(unittest.TestCase):

@@ -51,6 +51,8 @@ MASKS = [
                 + r'\d[\d,]{5,}\d(?![\d.-])'), '<num>'),
 ]
 RECALL_LIMIT = 6
+QUERY_CHARS = int(os.environ.get('SB_RECALL_QUERY_CHARS', '2000'))   # 2026-11-22: 300→2000, hooks/sb_recall.py와 같은 기준
+RECALLD_TIMEOUT = float(os.environ.get('SB_RECALLD_TIMEOUT', '5'))
 # sb_search --mode 가 층 저장소를 아직 안 만든 새 사용자에게 내는 unavailable 경고 코드(상태층 DB·미결 원장·규칙 폴더 없음).
 # 이것만이면 '조회 실패'가 아니라 '없음'이다. 상태층 테이블 없음·잠금 오류 같은 그 밖의 unavailable 은 실패로 둔다
 NOT_YET_CREATED = frozenset({'state_db_missing', 'loops_file_missing', 'rules_dir_missing'})
@@ -92,11 +94,11 @@ def mode(name: str, scope: str) -> Optional[List[Dict[str, Any]]]:
 
 def recall(query: str, project: str = '') -> Optional[List[Dict[str, Any]]]:
     """상주 회수 서버의 관련 기록. 확인 게이트를 못 넘으면 [], 서버 불통이면 None."""
-    params = {'q': query[:300], 'limit': RECALL_LIMIT}
+    params = {'q': query[:QUERY_CHARS], 'limit': RECALL_LIMIT}
     if project:
         params['project'] = project
     try:
-        with urllib.request.urlopen(recalld_url() + '/recall?' + urllib.parse.urlencode(params), timeout=3) as r:
+        with urllib.request.urlopen(recalld_url() + '/recall?' + urllib.parse.urlencode(params), timeout=RECALLD_TIMEOUT) as r:
             d = json.loads(r.read().decode('utf-8'))
         return d.get('items', []) if (d.get('gate') or {}).get('pass') else []
     except (OSError, ValueError, AttributeError):

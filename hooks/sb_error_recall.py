@@ -31,6 +31,8 @@ def _recalld_url() -> str:
 STATE_DIR = os.environ.get("SB_RECALL_STATE_DIR") or sb_config.sb_path("index", "sb-recall-state")
 LOG = os.environ.get("SB_ERROR_RECALL_LOG") or sb_config.sb_path("logs", "error_recall.jsonl")
 MAX_ITEMS = 2
+QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "2000"))   # 2026-11-22: 300→2000, sb_recall.py와 같은 기준
+RECALLD_TIMEOUT = float(os.environ.get("SB_RECALLD_TIMEOUT", "5"))
 NOT_ACTIONABLE = re.compile(r"(doesn't want to|was rejected|requires approval|haven't granted|permission to use|interrupted by user|user denied|wait for the user)", re.I)
 MAX_LOG_BYTES = 2_000_000
 OMO_FAILURE_RE = re.compile(
@@ -55,8 +57,8 @@ def arm(sid: str) -> str:
 
 
 def recall(query: str):
-    url = _recalld_url() + "/recall?" + urllib.parse.urlencode({"q": query[:300], "limit": str(MAX_ITEMS)})
-    with urllib.request.urlopen(url, timeout=3) as r:
+    url = _recalld_url() + "/recall?" + urllib.parse.urlencode({"q": query[:QUERY_CHARS], "limit": str(MAX_ITEMS)})
+    with urllib.request.urlopen(url, timeout=RECALLD_TIMEOUT) as r:
         d = json.loads(r.read().decode())
     if not (d.get("gate") or {}).get("pass"):
         return []

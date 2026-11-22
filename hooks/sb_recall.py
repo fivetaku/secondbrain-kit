@@ -26,6 +26,8 @@ for _s in (sys.stdin, sys.stdout):
 WORKER = os.environ.get("SB_RECALL_WORKER") or sb_config.worker_base_url()
 MAX_ITEMS = int(os.environ.get("SB_RECALL_MAX", "3"))   # 2026-10-31: 5→3. 실제 프롬프트 40개 블라인드 평가에서 잡음 -39, 쓸모 있는 기록을 받은 프롬프트 수는 그대로
 FETCH = int(os.environ.get("SB_RECALL_FETCH", "10"))    # 자기 세션·20분 내 기록을 거른 뒤에도 MAX_ITEMS 를 채우려고 넉넉히 받는다
+# 2026-11-22: 질의 자르기 300(워커)·500(recalld)→2000자. 긴 프롬프트 100개 실측 hit@5 .62→.65, 지연 p50 1.1→1.4s·최대 4.5s
+QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "2000"))
 LAST = {}   # 마지막 recalld 응답의 후보 순서·게이트 — 회수 방식 비교의 운영 기준선으로 남긴다
 MAX_CHARS = 700
 MIN_PROMPT = 12
@@ -80,7 +82,7 @@ def _get(path: str, params: dict):
 def search(q: str, project: str):
     """Observation-only search. The worker picks semantic candidates then orders them by date,
     so keep limits tight: global top-5 + project-scoped top-3, merged (project hits first)."""
-    q = q[:300]
+    q = q[:QUERY_CHARS]
     from concurrent.futures import ThreadPoolExecutor
     jobs = []
     with ThreadPoolExecutor(max_workers=2) as ex:
@@ -170,7 +172,7 @@ def _bodies(ids):
 BACKEND = os.environ.get("SB_RECALL_BACKEND", "recalld")
 # recalld 응답 대기(초). 2026-10-20 재순위기가 켜진 뒤 질의당 0.4~0.9초가 실측돼 1.5초면 느린 PC에서 버려졌다 → 3초.
 # 훅 전체 제한(15초) 안에서 워커 폴백(3초)까지 들어간다. SB_RECALLD_TIMEOUT 으로 조정.
-RECALLD_TIMEOUT_DEFAULT = 3.0
+RECALLD_TIMEOUT_DEFAULT = 5.0   # 2026-11-22: 3→5s. 긴 질의 전체를 보내면 최대 4.5s까지 걸린다
 
 
 def recalld_timeout() -> float:
@@ -186,7 +188,7 @@ def recalld_search(prompt: str, project: str):
     try:
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
-            {"q": prompt[:500], "project": project, "limit": str(FETCH)})
+            {"q": prompt[:QUERY_CHARS], "project": project, "limit": str(FETCH)})
         with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
             d = json.loads(r.read().decode("utf-8"))
     except Exception:
