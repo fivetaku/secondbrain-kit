@@ -1,7 +1,11 @@
 """2026-10-20 sb_recalld 하이브리드(키워드+벡터 결합 → 한국어 재순위 섞기) 계약.
 모델·Chroma 없이 가짜 객체로 순서·판정·폴백만 본다."""
 
+import json
+import os
+import sqlite3
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -68,6 +72,41 @@ class RerankerTests(unittest.TestCase):
     def test_no_model_or_single_candidate_returns_none(self) -> None:
         self.assertIsNone(reranker(None).order('q', [1, 2], ['a', 'b']))
         self.assertIsNone(reranker(FakeModel([1.0])).order('q', [1], ['a']))
+
+
+class TextsTests(unittest.TestCase):
+    def test_texts_includes_facts_and_bounds_json_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / 'mem.db'
+            con = sqlite3.connect(db_path)
+            con.execute(
+                'CREATE TABLE observations ('
+                'id INTEGER PRIMARY KEY, title TEXT, subtitle TEXT, narrative TEXT, '
+                'facts TEXT, concepts TEXT)'
+            )
+            con.executemany(
+                'INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    (1, 'title one', 'subtitle one', 'narrative one',
+                     json.dumps(['fact alpha', 'fact beta']), json.dumps(['concept alpha'])),
+                    (2, 'title two', None, 'narrative two', None, None),
+                    (3, 'title three', 'subtitle three', None, '[]', '[]'),
+                    (4, 'title four', 'subtitle four', 'narrative four', 'not-json',
+                     json.dumps(['concept delta'])),
+                    (5, 'title five', 'subtitle five', 'narrative five',
+                     json.dumps(['z' * 5000]), json.dumps(['concept five'])),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            with patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': str(db_path)}):
+                texts = sb_recalld.Engine._texts([1, 2, 3, 4, 5])
+
+        self.assertIn('fact alpha', texts[1])
+        self.assertIn('concept alpha', texts[1])
+        self.assertEqual(set(texts), {1, 2, 3, 4, 5})
+        self.assertLessEqual(max(map(len, texts.values())), 4000)
 
 
 def vectors(col):

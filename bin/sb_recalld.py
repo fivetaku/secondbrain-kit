@@ -105,6 +105,8 @@ FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
 VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '1800'))   # 벡터 스냅샷 갱신 간격(초)
 RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')
+TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'C').upper()
+TEXT_MAX_CHARS = 4000
 
 
 class Vectors:
@@ -227,6 +229,16 @@ def fuse(lexical, vector, lex_weight=LEX_WEIGHT):
     ln, vn = norm(lexical), norm(vector)
     score = {i: lex_weight * ln.get(i, 0.0) + (1 - lex_weight) * vn.get(i, 0.0) for i in set(ln) | set(vn)}
     return sorted(score, key=lambda i: (-score[i], i))
+
+
+def _json_strings(value):
+    if not isinstance(value, str) or not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in parsed if isinstance(item, str) and item] if isinstance(parsed, list) else []
 
 
 class Engine:
@@ -357,8 +369,22 @@ class Engine:
             return {}
         con = sqlite3.connect('file:%s?mode=ro' % Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).as_posix(), uri=True, timeout=2)
         with closing(con):
-            q = 'SELECT id, title, subtitle, narrative FROM observations WHERE id IN (%s)' % ','.join('?' * len(ids))
-            return {r[0]: '\n'.join(x or '' for x in r[1:]) for r in con.execute(q, ids)}
+            q = ('SELECT id, title, subtitle, narrative, facts, concepts FROM observations '
+                 'WHERE id IN (%s)') % ','.join('?' * len(ids))
+            out = {}
+            for oid, title, subtitle, narrative, facts, concepts in con.execute(q, ids):
+                fact_strings = _json_strings(facts)
+                concept_strings = _json_strings(concepts)
+                fields = [title or '', subtitle or '']
+                if TEXT_VARIANT == 'B':
+                    fields.extend(fact_strings)
+                    fields.append(narrative or '')
+                elif TEXT_VARIANT == 'C':
+                    fields.extend([narrative or '', *fact_strings, *concept_strings])
+                else:
+                    fields.append(narrative or '')
+                out[oid] = '\n'.join(fields)[:TEXT_MAX_CHARS]
+            return out
 
     @staticmethod
     def _meta(ids):
