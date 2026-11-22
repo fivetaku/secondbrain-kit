@@ -10,7 +10,7 @@ Design (2026-09-09, owner decision "알아서 가져다 쓰되 낭비는 말 것
 Fail-open: any error → no output, exit 0. Never blocks the prompt.
 Opt-out: SB_RECALL=0 in the environment (used by nightly/automation callers).
 """
-import json, os, re, sys, tempfile, time, urllib.parse, urllib.request
+import json, os, re, sqlite3, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
@@ -43,6 +43,36 @@ FAIL_NOTICE = ("[세컨브레인 회수 실패] 회수 서버(recalld·worker)�
 # 추가로 건너뛸 프롬프트 접두어(자동화 루프 등). 예: SB_RECALL_SKIP_PREFIXES="[fablize,/loop"
 SKIP_PREFIXES = tuple(x for x in os.environ.get("SB_RECALL_SKIP_PREFIXES", "").split(",") if x)
 SHORT_CMDS = re.compile(r"^(ㄱ+|ㄴ+|ㅇ+|ok|okay|yes|no|응|네|아니|계속|진행|진행해|진행시켜라?|해줘|해|고고|다시|취소|중단|멈춰|스톱|stop|continue|go)[.!~ ]*$", re.I)
+
+
+def claude_mem_project(session_id: str, cwd: str) -> str:
+    fallback = os.path.basename(os.path.normpath(cwd)) if cwd else ""
+    try:
+        db = sb_config.claude_mem_db()
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        row = con.execute(
+            "SELECT project FROM sdk_sessions WHERE content_session_id=? "
+            "ORDER BY started_at_epoch DESC, id DESC LIMIT 1", (session_id,)).fetchone()
+        con.close()
+        if row and row[0]:
+            return str(row[0])
+    except Exception:
+        pass
+    try:
+        top = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=1, check=True).stdout.strip()
+        common = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=1, check=True).stdout.strip()
+        common = os.path.realpath(os.path.abspath(os.path.join(cwd, common)))
+        if common != os.path.realpath(os.path.join(top, ".git")):
+            return os.path.basename(os.path.dirname(common))
+        return os.path.basename(os.path.normpath(top))
+    except Exception:
+        return fallback
 
 
 def gate(prompt: str) -> bool:
@@ -431,8 +461,7 @@ def main():
     if not gate(prompt):
         emit(corr)
         return
-    # claude-mem 의 project 는 cwd 폴더 이름이다(sb_scope id 와 다른 이름공간 — 의도된 분리).
-    project = os.path.basename(os.path.normpath(str(raw.get("cwd") or ""))) if raw.get("cwd") else ""
+    project = claude_mem_project(sid, str(raw.get("cwd") or ""))
     state_path = os.path.join(STATE_DIR, re.sub(r"[^\w-]", "_", sid) + ".json")
     if not os.path.exists(state_path):   # 새 세션일 때만: 오래된 세션 상태 파일 정리
         cutoff = time.time() - STATE_TTL_DAYS * 86400

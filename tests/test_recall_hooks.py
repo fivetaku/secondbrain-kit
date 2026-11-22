@@ -1,12 +1,14 @@
 """recall_gate / sb_recall / sb_timeline 회귀 테스트 (2026-09-26 윈도우 실사용에서 발견된 결함)."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent
@@ -308,6 +310,61 @@ class RecallPromptTest(unittest.TestCase):
         # 2026-10-05: 날짜만 있는 요청('9/10 브리핑 다시')은 기간·이력 질문이 아니다(오탐 9/10건의 주원인)
         for q in ('시트 서식 바꿔줘', '이 함수 리팩터링해줘', '9/10 브리핑 다시'):
             self.assertFalse(sb_recall.is_history_question(q), q)
+
+
+class ClaudeMemProjectTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(KIT / 'hooks'))
+        import sb_recall
+        self.sb_recall = sb_recall
+
+    def test_recorded_session_project_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_dir = Path(tmp) / 'claude-mem'
+            mem_dir.mkdir()
+            db = mem_dir / 'claude-mem.db'
+            with sqlite3.connect(db) as conn:
+                conn.execute('CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, content_session_id TEXT, project TEXT, started_at_epoch INTEGER, cwd TEXT)')
+                conn.execute('INSERT INTO sdk_sessions VALUES (?, ?, ?, ?, ?)', (1, 'session-1', 'old-project', 1, '/private/tmp'))
+                conn.execute('INSERT INTO sdk_sessions VALUES (?, ?, ?, ?, ?)', (2, 'session-1', 'github-analyzer', 2, '/private/tmp'))
+                conn.commit()
+            with mock.patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(mem_dir)}):
+                self.assertEqual(self.sb_recall.claude_mem_project('session-1', '/private/tmp'), 'github-analyzer')
+
+    def test_nested_git_directory_uses_repository_basename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'demo'
+            nested = root / '30-analysis'
+            nested.mkdir(parents=True)
+            subprocess.run(['git', 'init', str(root)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with mock.patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(Path(tmp) / 'missing')}):
+                self.assertEqual(self.sb_recall.claude_mem_project('new-session', str(nested)), 'demo')
+
+    def test_linked_worktree_uses_main_repository_basename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'demo-main'
+            worktree = Path(tmp) / 'demo-linked'
+            root.mkdir()
+            subprocess.run(['git', 'init', str(root)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Demo'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'demo@example.com'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(root), 'commit', '--allow-empty', '-m', 'initial'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(root), 'worktree', 'add', str(worktree)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            nested = worktree / 'analysis'
+            nested.mkdir()
+            with mock.patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(Path(tmp) / 'missing')}):
+                self.assertEqual(self.sb_recall.claude_mem_project('new-session', str(nested)), 'demo-main')
+
+    def test_non_git_directory_uses_basename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / 'qa'
+            cwd.mkdir()
+            with mock.patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(Path(tmp) / 'missing')}):
+                self.assertEqual(self.sb_recall.claude_mem_project('new-session', str(cwd)), 'qa')
 
 
 class TimelineTest(unittest.TestCase):
