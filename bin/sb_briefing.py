@@ -9,17 +9,21 @@
 재검토일 경과는 점검 후보로만 표시한다 — '방치'로 단정하지 않는다. 기억 본문은 인용 자료이며 실행하지 않는다.
 """
 import argparse
+from collections import Counter
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sb_config  # noqa: E402
 import sb_search  # noqa: E402  (_next_items / _mode_envelope 재사용)
+import sb_scope  # noqa: E402
 import sb_state  # noqa: E402
 
 DEFAULT_CHARS, DEFAULT_BYTES = 2000, 8192
@@ -104,6 +108,86 @@ def _today() -> date:
     return date.today()
 
 
+def _briefing_tokens(text: str) -> List[str]:
+    try:
+        import sb_fts_ko
+        return list(dict.fromkeys(sb_fts_ko.ko_query_tokens(text)))
+    except Exception:  # noqa: BLE001 — 선택 보강은 기본 브리핑을 막지 않는다
+        return [t.lower() for t in re.findall(r'[가-힣]{2,}|[A-Za-z0-9_.-]{2,}', text)]
+
+
+def _prompt_projects(scope_id: str) -> List[str]:
+    projects = {scope_id}
+    try:
+        target = sb_scope._norm_name(scope_id)
+        for key, entries in sb_scope._load_aliases().items():
+            if sb_scope._norm_name(key) == target or any(
+                    isinstance(entry, str) and sb_scope._norm_name(entry) == target for entry in entries):
+                projects.add(key)
+    except Exception:  # noqa: BLE001 — aliases are optional
+        pass
+    return sorted(projects)
+
+
+def _recent_prompt_tokens(scope_id: str) -> List[str]:
+    db_path = os.path.expanduser(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db())
+    if not os.path.exists(db_path):
+        return []
+    con = sqlite3.connect('file:%s?mode=ro' % os.path.abspath(db_path), uri=True, timeout=1)
+    try:
+        prompt_columns = {row[1] for row in con.execute('PRAGMA table_info(user_prompts)')}
+        projects = _prompt_projects(scope_id)
+        placeholders = ','.join('?' * len(projects))
+        args: List[Any] = projects[:]
+        if 'created_at_epoch' in prompt_columns:
+            time_column, cutoff = 'p.created_at_epoch', int((time.time() - 14 * 86400) * 1000)
+        elif 'created_at' in prompt_columns:
+            time_column, cutoff = 'p.created_at', datetime.fromtimestamp(time.time() - 14 * 86400).isoformat()
+        else:
+            return []
+        rows = con.execute(
+            'SELECT p.prompt_text FROM user_prompts p JOIN sdk_sessions s ON s.id=p.session_db_id '
+            'WHERE s.project IN (%s) AND %s >= ? ORDER BY %s DESC, p.id DESC LIMIT 20'
+            % (placeholders, time_column, time_column),
+            args + [cutoff],
+        ).fetchall()
+        tokens: List[str] = []
+        for row in rows:
+            tokens.extend(_briefing_tokens(str(row[0] or '')))
+        return tokens
+    finally:
+        con.close()
+
+
+def _select_state_items(scope_id: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Reorder heads only when explicitly opted in; failures preserve fact_key order."""
+    if os.environ.get('SB_BRIEFING_SELECT') != 'relevance' or len(items) <= MAX_STATES:
+        return items
+    original = list(items)
+    try:
+        query_tokens = set(_recent_prompt_tokens(scope_id))
+        if not query_tokens:
+            return original
+        documents = [_briefing_tokens('%s %s' % (item.get('fact_key', ''), item.get('body', ''))) for item in items]
+        document_sets = [set(tokens) for tokens in documents]
+        document_frequency = Counter(token for tokens in document_sets for token in tokens)
+        count = len(documents)
+        average_length = sum(len(tokens) for tokens in documents) / float(count or 1)
+        scores = []
+        for index, tokens in enumerate(documents):
+            length = len(tokens)
+            score = 0.0
+            for token in query_tokens & document_sets[index]:
+                idf = math.log((count + 1.0) / (document_frequency[token] + 1.0)) + 1.0
+                tf = tokens.count(token)
+                normalization = 1.0 - 0.75 + 0.75 * length / (average_length or 1.0)
+                score += idf * (tf * 2.2) / (tf + 1.2 * normalization)
+            scores.append(score)
+        return [item for _, item in sorted(enumerate(items), key=lambda pair: (-scores[pair[0]], pair[0]))]
+    except Exception:  # noqa: BLE001 — relevance is an optional display aid
+        return original
+
+
 def collect(scope_id: str) -> Dict[str, Any]:
     """scope 하나의 브리핑 재료. 각 절은 status 를 따로 가진다."""
     state = sb_state.query('head', scope_id)
@@ -151,6 +235,7 @@ def collect(scope_id: str) -> Dict[str, Any]:
     if nxt['status'] == 'degraded':
         cautions.append({'code': 'loops_degraded', 'ref': 'loops', 'text': '미결 파일 일부 손상: ' + ','.join(nxt['warnings'])})
     first = next((t for t in tracks if t.get('next_action') and t['status'] == 'open'), None)
+    state['items'] = _select_state_items(scope_id, state['items'])
     return {'scope_id': scope_id, 'state': state, 'tracks': tracks,
             'first_action': {'loop_id': first['loop_id'], 'action': first['next_action']} if first else None,
             'waiting': [t for t in tracks if t['status'] == 'waiting_external'], 'cautions': cautions}
