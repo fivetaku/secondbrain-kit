@@ -105,8 +105,9 @@ FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
 VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '1800'))   # 벡터 스냅샷 갱신 간격(초)
 RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')
-# C(facts·concepts 포함)는 긴 질의 hit@5 +4%p(95% CI 0~+9%p)로 경계선인데 짧은 질의 지연이 +110ms라 기본은 A(2026-11-22).
-TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'A').upper()
+# C(facts·concepts 포함): 긴 질의 hit@5 +4%p(95% CI 0~+9%p), 비용은 지연 중앙값 +70ms(짧은 질의 +110ms).
+# 회수 한 번(약 1.5초)에 비해 무시할 만한 비용이라 기본으로 둔다(2026-11-23). A는 이전 입력(title·subtitle·narrative).
+TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'C').upper()
 TEXT_MAX_CHARS = 4000
 
 

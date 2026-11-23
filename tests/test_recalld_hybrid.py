@@ -109,8 +109,8 @@ class TextsTests(unittest.TestCase):
         self.assertIn('concept alpha', texts[1])
         self.assertEqual(set(texts), {1, 2, 3, 4, 5})
         self.assertLessEqual(max(map(len, texts.values())), 4000)
-        self.assertEqual(sb_recalld.TEXT_VARIANT, 'A')
-        self.assertNotIn('fact alpha', default_texts[1])
+        self.assertEqual(sb_recalld.TEXT_VARIANT, 'C')
+        self.assertIn('fact alpha', default_texts[1])
 
 
 def vectors(col):
