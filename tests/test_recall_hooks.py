@@ -32,11 +32,21 @@ def run_hook(script, payload, env_extra=None):
 class _GateHarness:
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.env = {'SB_RECALL_GATE_DIR': self.tmp.name}
+        # 2026-11-17: SB_HOME 을 주지 않으면 게이트가 판정 기록을 실제 홈(~/.secondbrain/logs/recall-gate.jsonl)에 쓴다
+        # (전체 실행 1회에 6~7줄 — sb health 의 게이트 판정 수가 시험 줄로 부푼다). 기록도 임시 홈으로 보낸다.
+        self.sbhome = tempfile.TemporaryDirectory()
+        self.env = {'SB_RECALL_GATE_DIR': self.tmp.name, 'SB_HOME': self.sbhome.name}
         self.sid = 'test-%d' % time.time_ns()
 
     def tearDown(self):
         self.tmp.cleanup()
+        self.sbhome.cleanup()
+
+    def gate_rows(self):
+        log = Path(self.sbhome.name) / 'logs' / 'recall-gate.jsonl'
+        if not log.exists():
+            return []
+        return [json.loads(x) for x in log.read_text(encoding='utf-8').splitlines() if x.strip()]
 
     def needs(self):
         import hashlib
@@ -77,6 +87,13 @@ class RecallGateTest(_GateHarness, unittest.TestCase):
         out = self.gate(hook_event_name='Stop', stop_hook_active=False)
         self.assertEqual(out['decision'], 'block')
         self.assertIsNone(self.gate(hook_event_name='Stop', stop_hook_active=False))  # 프롬프트당 1회
+
+    def test_gate_decision_log_goes_to_isolated_home(self):
+        # 판정 기록은 시험이 준 SB_HOME 아래에만 남는다(실제 홈 기록을 건드리지 않는다)
+        self.needs()
+        self.assertEqual(self.gate(hook_event_name='Stop', stop_hook_active=False)['decision'], 'block')
+        rows = self.gate_rows()
+        self.assertEqual([r.get('decision') for r in rows], ['block'])
 
     def test_stop_passes_when_stop_hook_active(self):
         self.needs()
@@ -426,9 +443,13 @@ class StopGateScopeTest(unittest.TestCase):
         from unittest import mock
         sys.path.insert(0, str(KIT / 'hooks'))
         import sb_recall
+        # 2026-11-17: 이 시험이 실제 홈의 logs/recall.jsonl 에 줄을 쓰고 떠 있는 회수 서버(37791)에 질의하던 것을 막는다 —
+        # 기록은 임시 SB_HOME 으로, 백엔드는 아래에서 대역으로 바꾼 워커 경로(search)로 고정한다.
         with tempfile.TemporaryDirectory() as gate, tempfile.TemporaryDirectory() as state, \
-                mock.patch.dict(os.environ, {'SB_RECALL_GATE_DIR': gate}), \
+                tempfile.TemporaryDirectory() as sbhome, \
+                mock.patch.dict(os.environ, {'SB_RECALL_GATE_DIR': gate, 'SB_HOME': sbhome}), \
                 mock.patch.object(sb_recall, 'STATE_DIR', state), \
+                mock.patch.object(sb_recall, 'BACKEND', 'worker'), \
                 mock.patch.object(sb_recall, 'gate', return_value=True), \
                 mock.patch.object(sb_recall, 'search', return_value=[{'id': 1}]), \
                 mock.patch.object(sb_recall, 'enrich', return_value=[{'id': 1, 'date': '09-01', 'title': 't'}]), \
@@ -520,14 +541,20 @@ class RecallDeliveryTest(unittest.TestCase):
         finally:
             tmp.cleanup()
 
-    def test_unreadable_memory_db_still_renders_titles(self):
-        items = [{'id': 7, 'title': 'title-7', 'project': 'kit', 'score': 1.0}]
-        with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db',
-                               return_value='/path/that/does/not/exist/claude-mem.db'):
-            enriched = self.sb_recall.enrich(items, 'sid')
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(self.sb_recall, '_bodies', return_value={}):
-            rendered = self.sb_recall.render_context(enriched, 'kit')
-        self.assertIn('- #7  kit · title-7', rendered)
+    def test_unreadable_memory_db_fails_closed_and_fail_open_still_renders_titles(self):
+        missing = '/path/that/does/not/exist/claude-mem.db'
+        for env, expected in (({}, None), ({'SB_RECALL_ENRICH_FAIL_OPEN': '1'}, '- #7  kit · title-7')):
+            with self.subTest(env=env):
+                items = [{'id': 7, 'title': 'title-7', 'project': 'kit', 'score': 1.0}]
+                with mock.patch.object(self.sb_recall.sb_config, 'claude_mem_db', return_value=missing), \
+                        mock.patch.dict(os.environ, env, clear=True):
+                    enriched = self.sb_recall.enrich(items, 'sid')
+                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(self.sb_recall, '_bodies', return_value={}):
+                    rendered = self.sb_recall.render_context(enriched, 'kit')
+                if expected is None:
+                    self.assertEqual((enriched, rendered), ([], ''))
+                else:
+                    self.assertIn(expected, rendered)
 
     def test_excerpt_with_no_items_renders_nothing(self):
         self.assertEqual(self.render([], env={'SB_RECALL_DELIVERY': 'excerpt'}), '')
