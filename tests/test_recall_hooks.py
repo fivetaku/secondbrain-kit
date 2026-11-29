@@ -290,8 +290,8 @@ class RecalldTimeoutTest(unittest.TestCase):
     def test_default_is_five_seconds(self):
         self.assertEqual(self.timeout_used(None), 5.0)
 
-    def test_long_prompt_query_is_cut_to_300_chars(self):
-        self.assertEqual(len(self.request(None, '가' * 2500)['q']), 300)
+    def test_long_prompt_query_is_cut_to_700_chars(self):
+        self.assertEqual(len(self.request(None, '가' * 2500)['q']), 700)
 
     def test_env_override(self):
         self.assertEqual(self.timeout_used('0.8'), 0.8)

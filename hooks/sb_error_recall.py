@@ -31,7 +31,7 @@ def _recalld_url() -> str:
 STATE_DIR = os.environ.get("SB_RECALL_STATE_DIR") or sb_config.sb_path("index", "sb-recall-state")
 LOG = os.environ.get("SB_ERROR_RECALL_LOG") or sb_config.sb_path("logs", "error_recall.jsonl")
 MAX_ITEMS = 2
-QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "300"))   # sb_recall.py와 같은 기준
+QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "700"))   # sb_recall.py와 같은 기준
 RECALLD_TIMEOUT = float(os.environ.get("SB_RECALLD_TIMEOUT", "5"))
 NOT_ACTIONABLE = re.compile(r"(doesn't want to|was rejected|requires approval|haven't granted|permission to use|interrupted by user|user denied|wait for the user)", re.I)
 MAX_LOG_BYTES = 2_000_000

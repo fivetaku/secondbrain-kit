@@ -26,9 +26,9 @@ for _s in (sys.stdin, sys.stdout):
 WORKER = os.environ.get("SB_RECALL_WORKER") or sb_config.worker_base_url()
 MAX_ITEMS = int(os.environ.get("SB_RECALL_MAX", "3"))   # 2026-10-31: 5→3. 실제 프롬프트 40개 블라인드 평가에서 잡음 -39, 쓸모 있는 기록을 받은 프롬프트 수는 그대로
 FETCH = int(os.environ.get("SB_RECALL_FETCH", "10"))    # 자기 세션·20분 내 기록을 거른 뒤에도 MAX_ITEMS 를 채우려고 넉넉히 받는다
-# 질의는 프롬프트 앞 300자. 2000자는 긴 프롬프트 100개에서 hit@5 +5%p(95% CI −4~+13%p)로 유의하지 않은데
-# 지연 p95가 1.7→5.8초로 늘어 되돌렸다(2026-11-22).
-QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "300"))
+# 질의는 프롬프트 앞 700자. 300자 초과 실제 프롬프트 247건에서 700자가 품질 최고점
+# (MRR@10 .404→.452, 차이 95% CI +.018~+.081), 1000자 이상은 품질 그대로 지연 꼬리만 길어졌다(2026-11-23).
+QUERY_CHARS = int(os.environ.get("SB_RECALL_QUERY_CHARS", "700"))
 LAST = {}   # 마지막 recalld 응답의 후보 순서·게이트 — 회수 방식 비교의 운영 기준선으로 남긴다
 MAX_CHARS = 700
 MIN_PROMPT = 12
