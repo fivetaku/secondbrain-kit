@@ -282,6 +282,20 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertIn('sync failed', err.getvalue())
         self.assertIn('locked', err.getvalue())
 
+    def test_failed_full_pass_waits_for_the_next_interval(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        import io
+        with patch.object(e.ko, 'ensure_current', side_effect=RuntimeError('busy')) as full, \
+                patch.object(e.ko, 'append_new', return_value={'indexed': 0, 'full': False}) as append, \
+                patch.object(sys, 'stderr', io.StringIO()):
+            e._sync_now()
+            e.last_sync = 0.0
+            e._sync_now()
+        full.assert_called_once()      # 실패해도 17초짜리 전체 검사를 매 주기 다시 하지 않는다
+        append.assert_called_once()
+
     def test_full_pass_runs_once_the_full_sync_interval_passes(self) -> None:
         self.insert((1, '검색 색인을 개선했다'))
         e = sb_recalld.Engine()

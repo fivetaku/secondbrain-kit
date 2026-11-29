@@ -352,9 +352,9 @@ class Engine:
             if force or time.time() - self.last_sync >= SYNC_EVERY:
                 try:
                     if force or time.time() - self.last_full >= FULL_SYNC_EVERY:
+                        self.last_full = time.time()   # 실패해도 다음 전체 검사는 한 주기 뒤(17초짜리를 2분마다 되풀이하지 않게)
                         self.ko.ensure_current()
                         self._load_df()
-                        self.last_full = time.time()
                     elif self.ko.append_new().get('full'):   # 색인을 통째로 다시 만들었으면 df도 다시 센다
                         self._load_df()
                         self.last_full = time.time()
