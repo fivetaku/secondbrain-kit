@@ -626,9 +626,10 @@ def claude_hooks(args) -> None:
     cur = read_json(path)
     hooks = _strip_ours(cur.get('hooks', {}))
     _add(hooks, 'SessionStart', 'startup|resume|clear|compact',
-         py_cmd('hooks/session_context.py', '--harness', 'claude'), 15)
+         py_cmd('hooks/session_context.py', '--harness', 'claude'), 30)
     # 15초: 저사양 윈도우에서 프로세스 기동만 2~9초 걸려 8초면 결과가 버려졌다(2026-09-27)
-    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), 15)
+    # 30초: claude-mem 워커 콜드부팅과 겹치면 15초도 넘겨 결과가 버려졌다(2026-11-15)
+    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), 30)
     # 도구 실패 시 같은 오류를 다룬 과거 기록 회수(세션 해시로 on/control 무작위 대조, 2026-10-21)
     if claude_version() >= MIN_CLAUDE_FOR_FAILURE_HOOK:
         _add(hooks, 'PostToolUseFailure', None, py_cmd('hooks/sb_error_recall.py'), 8)
