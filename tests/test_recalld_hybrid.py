@@ -261,6 +261,27 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertEqual(e.n_docs, 4)
         self.assertEqual(e.df_max_id, 4)
 
+    def test_full_fallback_inside_append_new_recounts_df(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'append_new', return_value={'indexed': 1, 'full': True}), \
+                patch.object(e, '_load_df') as recount, patch.object(e, '_add_new_df') as add:
+            e._sync_now()
+        recount.assert_called_once()
+        add.assert_not_called()
+
+    def test_sync_failure_is_logged_not_silent(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        import io
+        err = io.StringIO()
+        with patch.object(e.ko, 'append_new', side_effect=RuntimeError('locked')), patch.object(sys, 'stderr', err):
+            e._sync_now()
+        self.assertIn('sync failed', err.getvalue())
+        self.assertIn('locked', err.getvalue())
+
     def test_full_pass_runs_once_the_full_sync_interval_passes(self) -> None:
         self.insert((1, '검색 색인을 개선했다'))
         e = sb_recalld.Engine()

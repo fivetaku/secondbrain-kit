@@ -198,13 +198,14 @@ def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) 
 
     Updates and deletes stay with the full pass (ensure_current/build: the hourly job and
     sb_recalld's periodic full sync). A missing index, another tokenizer or another source
-    falls back to the full pass.
+    falls back to the full pass; the result then carries full=True so callers rebuild
+    anything derived from the whole index.
     """
     start = time.monotonic()
     source = _source_path(db_path)
     target = _path(index_path)
     if not target.exists() or not source.exists() or source.samefile(target):
-        return _synchronize(index_path, db_path, False, 500, True)
+        return dict(_synchronize(index_path, db_path, False, 500, True), full=True)
     tokenizer = _tokenizer()
     with (target.parent / (target.name + '.lock')).open('a') as lock:
         _flock(lock, sb_lock.LOCK_EX)
@@ -223,8 +224,8 @@ def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) 
                                         [('max_id', str(max(int(meta.get('max_id', 0)), rows[-1]['id']))),
                                          ('last_build', str(int(time.time())))])
                 return {'indexed': len(rows), 'max_id': rows[-1]['id'] if rows else after,
-                        'took_ms': round((time.monotonic() - start) * 1000)}
-    return _synchronize(index_path, db_path, False, 500, True)
+                        'took_ms': round((time.monotonic() - start) * 1000), 'full': False}
+    return dict(_synchronize(index_path, db_path, False, 500, True), full=True)
 
 
 def build(index_path: str = None, db_path: str = None, full: bool = False, batch: int = 500) -> Dict[str, Any]:

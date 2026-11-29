@@ -40,9 +40,11 @@ import sb_config  # noqa: E402
 
 PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
 DB = ''
-# 색인 동기화 최소 간격(초). 평소엔 새 기록만 색인·df에 더한다(수십 ms).
+# 색인 동기화 최소 간격(초). 평소엔 새 기록만 색인·df에 더한다(1~2초).
 # 원장 전수 대조(ensure_current)와 df 전체 재계산은 기록 25만 건에서 합쳐 17초가 걸려 같은 프로세스의
 # 회수 요청을 3배 느리게 했다(2026-11-29 실측). 그래서 기동 때와 FULL_SYNC_EVERY마다만 한다.
+# 시간당 색인 잡은 색인의 수정·삭제를 바로잡지만 이 프로세스의 df는 건드리지 않는다. 그래서 df에는
+# 수정·삭제가 다음 전체 검사까지(최대 FULL_SYNC_EVERY) 늘게 반영된다. df는 드문 단어 판정(비율 10% 미만)에만 쓴다.
 SYNC_EVERY = float(os.environ.get('SB_RECALLD_SYNC_EVERY', '20'))
 FULL_SYNC_EVERY = float(os.environ.get('SB_RECALLD_FULL_SYNC_EVERY', '21600'))
 FRESH_MINUTES = 20         # 이보다 새 실시간 관찰은 회상 대상에서 뺀다(훅의 enrich 와 같은 기준)
@@ -353,11 +355,13 @@ class Engine:
                         self.ko.ensure_current()
                         self._load_df()
                         self.last_full = time.time()
+                    elif self.ko.append_new().get('full'):   # 색인을 통째로 다시 만들었으면 df도 다시 센다
+                        self._load_df()
+                        self.last_full = time.time()
                     else:
-                        self.ko.append_new()
                         self._add_new_df()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001 — 회수는 계속 서비스하고 다음 주기에 다시 한다
+                    sys.stderr.write(f'sb_recalld: sync failed: {type(exc).__name__}: {exc}\n')
                 self.last_sync = time.time()
         finally:
             self.lock.release()
