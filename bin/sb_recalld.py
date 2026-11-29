@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,8 +37,11 @@ import sb_config  # noqa: E402
 
 PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
 DB = ''
-# 색인 동기화 최소 간격(초). 동기화는 원장 전수 대조라 기록 수에 비례해 느려지므로 요청 경로 밖(백그라운드)에서 돈다.
+# 색인 동기화 최소 간격(초). 평소엔 새 기록만 색인·df에 더한다(수십 ms).
+# 원장 전수 대조(ensure_current)와 df 전체 재계산은 기록 25만 건에서 합쳐 17초가 걸려 같은 프로세스의
+# 회수 요청을 3배 느리게 했다(2026-11-29 실측). 그래서 기동 때와 FULL_SYNC_EVERY마다만 한다.
 SYNC_EVERY = float(os.environ.get('SB_RECALLD_SYNC_EVERY', '20'))
+FULL_SYNC_EVERY = float(os.environ.get('SB_RECALLD_FULL_SYNC_EVERY', '21600'))
 FRESH_MINUTES = 20         # 이보다 새 실시간 관찰은 회상 대상에서 뺀다(훅의 enrich 와 같은 기준)
 GATE_MATCHED, GATE_MATCHED_LOW, GATE_COVERAGE = 3, 2, 0.6
 RARE_DF = 0.10             # 이 비율 미만의 기록에만 나오는 단어를 '드문 단어'로 본다
@@ -249,8 +253,8 @@ class Engine:
         self.ko = sb_fts_ko
         self.ko._tokenizer()
         self.lock = threading.Lock()
-        self.last_sync = 0.0
-        self.df, self.n_docs = {}, 1
+        self.last_sync = self.last_full = 0.0
+        self.df, self.n_docs, self.df_max_id = Counter(), 1, 0
         self.sync(force=True)
         self.vectors = Vectors() if HYBRID else None
         self.reranker = Reranker() if HYBRID and os.environ.get('SB_RECALLD_RERANK', '1') == '1' else None
@@ -269,9 +273,13 @@ class Engine:
         try:
             if force or time.time() - self.last_sync >= SYNC_EVERY:
                 try:
-                    r = self.ko.ensure_current()
-                    if force or not self.df or (isinstance(r, dict) and (r.get('indexed') or r.get('removed'))):
+                    if force or time.time() - self.last_full >= FULL_SYNC_EVERY:
+                        self.ko.ensure_current()
                         self._load_df()
+                        self.last_full = time.time()
+                    else:
+                        self.ko.append_new()
+                        self._add_new_df()
                 except Exception:  # noqa: BLE001
                     pass
                 self.last_sync = time.time()
@@ -279,15 +287,27 @@ class Engine:
             self.lock.release()
 
     def _load_df(self):
-        """단어별 문서 빈도 — 드문 단어 판정용(기록 수백~수천 건이라 적재 시 한 번 계산)."""
-        from collections import Counter
+        """단어별 문서 빈도 — 드문 단어 판정용. 전체 다시 세기는 기록 25만 건에서 12초라 기동·전체 검사 때만 한다."""
         df = Counter()
-        n = 0
+        n = top = 0
         with closing(self.ko.open_index(create=False)) as conn:
-            for (body,) in conn.execute('SELECT body FROM ko_fts'):
+            for rowid, body in conn.execute('SELECT rowid, body FROM ko_fts'):
                 n += 1
+                top = max(top, rowid)
                 df.update(set((body or '').lower().split()))
-        self.df, self.n_docs = df, max(1, n)
+        self.df, self.n_docs, self.df_max_id = df, max(1, n), top
+
+    def _add_new_df(self):
+        """색인에 새로 들어온 기록(이 프로세스나 시간당 색인 잡이 넣은 것)만 df에 더한다.
+        수정·삭제로 생긴 차이는 다음 전체 검사(FULL_SYNC_EVERY)에서 바로잡힌다."""
+        with closing(self.ko.open_index(create=False)) as conn:
+            rows = conn.execute('SELECT rowid, body FROM ko_fts WHERE rowid > ? ORDER BY rowid',
+                                (self.df_max_id,)).fetchall()
+        for _rowid, body in rows:
+            self.df.update(set((body or '').lower().split()))
+        if rows:
+            self.n_docs += len(rows)
+            self.df_max_id = rows[-1][0]
 
     def nouns(self, text):
         ident = [w.lower() for w in re.findall(r'[A-Za-z0-9_]+(?:[._/-][A-Za-z0-9_]+)*', text)]

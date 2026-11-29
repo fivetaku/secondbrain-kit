@@ -100,6 +100,27 @@ class KoreanFTSTests(unittest.TestCase):
         result = ko.build(batch=1)
         self.assertEqual((result['indexed'], result['skipped'], result['max_id']), (1, 1, 2))
 
+    def test_append_new_indexes_only_rows_after_the_highest_id(self) -> None:
+        self.insert()
+        ko.build()
+        with contextlib.closing(sqlite3.connect(self.source)) as db:
+            db.execute("UPDATE observations SET text='자동차', content_hash='hash-9' WHERE id=1")
+            db.commit()
+        self.insert(2, text='색인을 추가했다', content_hash='hash-2')
+        result = ko.append_new()
+        self.assertEqual((result['indexed'], result['max_id']), (1, 2))
+        self.assertEqual([row[0] for row in ko.search_ko('색인', 10)], [2])
+        self.assertEqual([row[0] for row in ko.search_ko('검색', 10)], [1])   # 수정분은 전체 검사(build)에 맡긴다
+        self.assertEqual(ko.append_new()['indexed'], 0)
+        self.assertEqual(ko.build()['indexed'], 1)
+        self.assertEqual([row[0] for row in ko.search_ko('자동차', 10)], [1])
+
+    def test_append_new_without_an_index_does_a_full_build(self) -> None:
+        self.insert()
+        self.insert(2, text='색인을 추가했다', content_hash='hash-2')
+        self.assertEqual(ko.append_new()['indexed'], 2)
+        self.assertEqual(ko.status()['documents'], 2)
+
     def test_hash_change_replaces_old_body(self) -> None:
         self.insert(text='바나나')
         ko.build()

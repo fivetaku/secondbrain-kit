@@ -153,23 +153,16 @@ def _build_snapshot(src: sqlite3.Connection, dst: sqlite3.Connection, source: Pa
             dst.execute('DELETE FROM ko_docs')
             dst.execute('DELETE FROM ko_meta')
             previous = {}
-        cursor = src.execute('SELECT id, project, title, subtitle, narrative, text, facts, concepts FROM observations ORDER BY id')
+        cursor = src.execute(f'SELECT {_COLUMNS} FROM observations ORDER BY id')
         while rows := cursor.fetchmany(batch):
             for row in rows:
                 obs_id = row['id']
                 max_id = max(max_id, obs_id)
-                # Source hashes can be null or omit project/subtitle/facts. Hash
-                # actual indexed fields instead; unchanged rows need no Kiwi work.
-                digest = hashlib.sha256(json.dumps(tuple(row), ensure_ascii=False).encode()).hexdigest()
+                digest = _digest(row)
                 if previous.pop(obs_id, None) == (digest, tokenizer):
                     skipped += 1
                     continue
-                body = _body(row)
-                _remove(dst, [obs_id])
-                dst.execute('INSERT INTO ko_docs VALUES (?, ?, ?, ?, ?)',
-                            (obs_id, row['project'], digest, tokenizer, int(time.time())))
-                dst.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?, ?, ?, ?)',
-                            (obs_id, obs_id, row['project'], body))
+                _write(dst, row, digest, tokenizer)
                 indexed += 1
         removed = len(previous)
         _remove(dst, previous)
@@ -179,6 +172,59 @@ def _build_snapshot(src: sqlite3.Connection, dst: sqlite3.Connection, source: Pa
                              ('source_path', str(source)), ('last_build', str(int(time.time())))])
     return {'indexed': indexed, 'skipped': skipped, 'removed': removed,
             'max_id': max_id, 'took_ms': round((time.monotonic() - start) * 1000)}
+
+
+_COLUMNS = 'id, project, title, subtitle, narrative, text, facts, concepts'
+
+
+def _digest(row: sqlite3.Row) -> str:
+    # Source hashes can be null or omit project/subtitle/facts. Hash
+    # actual indexed fields instead; unchanged rows need no Kiwi work.
+    return hashlib.sha256(json.dumps(tuple(row), ensure_ascii=False).encode()).hexdigest()
+
+
+def _write(dst: sqlite3.Connection, row: sqlite3.Row, digest: str, tokenizer: str) -> None:
+    obs_id = row['id']
+    body = _body(row)
+    _remove(dst, [obs_id])
+    dst.execute('INSERT INTO ko_docs VALUES (?, ?, ?, ?, ?)',
+                (obs_id, row['project'], digest, tokenizer, int(time.time())))
+    dst.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?, ?, ?, ?)',
+                (obs_id, obs_id, row['project'], body))
+
+
+def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Index only source rows above the index's highest id; seconds cheaper than ensure_current.
+
+    Updates and deletes stay with the full pass (ensure_current/build: the hourly job and
+    sb_recalld's periodic full sync). A missing index, another tokenizer or another source
+    falls back to the full pass.
+    """
+    start = time.monotonic()
+    source = _source_path(db_path)
+    target = _path(index_path)
+    if not target.exists() or not source.exists() or source.samefile(target):
+        return _synchronize(index_path, db_path, False, 500, True)
+    tokenizer = _tokenizer()
+    with (target.parent / (target.name + '.lock')).open('a') as lock:
+        _flock(lock, sb_lock.LOCK_EX)
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, \
+                closing(open_index(str(target))) as dst:
+            meta = dict(dst.execute('SELECT key, value FROM ko_meta'))
+            if meta.get('tokenizer') == tokenizer and meta.get('source_path') == str(source):
+                after = dst.execute('SELECT coalesce(max(obs_id), 0) FROM ko_docs').fetchone()[0]
+                src.row_factory = sqlite3.Row
+                rows = src.execute(f'SELECT {_COLUMNS} FROM observations WHERE id > ? ORDER BY id', (after,)).fetchall()
+                with dst:
+                    for row in rows:
+                        _write(dst, row, _digest(row), tokenizer)
+                    if rows:
+                        dst.executemany('INSERT OR REPLACE INTO ko_meta VALUES (?, ?)',
+                                        [('max_id', str(max(int(meta.get('max_id', 0)), rows[-1]['id']))),
+                                         ('last_build', str(int(time.time())))])
+                return {'indexed': len(rows), 'max_id': rows[-1]['id'] if rows else after,
+                        'took_ms': round((time.monotonic() - start) * 1000)}
+    return _synchronize(index_path, db_path, False, 500, True)
 
 
 def build(index_path: str = None, db_path: str = None, full: bool = False, batch: int = 500) -> Dict[str, Any]:

@@ -219,5 +219,56 @@ class EngineHybridTests(unittest.TestCase):
         self.assertFalse(d['gate']['pass'])
 
 
+class IncrementalSyncTests(unittest.TestCase):
+    """요청 경로의 동기화는 새 기록만 색인·df에 더한다(전체 검사는 기동 때와 FULL_SYNC_EVERY마다)."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = str(Path(temp.name) / 'source.sqlite')
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT, title TEXT, subtitle TEXT, '
+                       'narrative TEXT, text TEXT, facts TEXT, concepts TEXT, created_at_epoch INTEGER, content_hash TEXT)')
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': self.source, 'SB_HOME': str(Path(temp.name) / 'home'),
+                                      'SB_KO_INDEX': str(Path(temp.name) / 'index.sqlite')})
+        env.start()
+        self.addCleanup(env.stop)
+        hybrid = patch.object(sb_recalld, 'HYBRID', False)
+        hybrid.start()
+        self.addCleanup(hybrid.stop)
+
+    def insert(self, *rows) -> None:
+        with sqlite3.connect(self.source) as db:
+            db.executemany('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                           [(i, 'demo', '', '', '', text, '[]', '[]', 0, f'h{i}') for i, text in rows])
+
+    def full_df(self, e):
+        from collections import Counter
+        df = Counter()
+        with e.ko.open_index(create=False) as conn:
+            for (body,) in conn.execute('SELECT body FROM ko_fts'):
+                df.update(set((body or '').lower().split()))
+        return df
+
+    def test_regular_sync_appends_new_rows_without_a_full_scan(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'), (2, '배포 스크립트를 고쳤다'))
+        e = sb_recalld.Engine()
+        self.insert((3, '색인 동기화를 줄였다'), (4, '회수 지연을 재었다'))
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'ensure_current', side_effect=AssertionError('full scan on the request path')):
+            e._sync_now()
+        self.assertEqual(dict(e.df), dict(self.full_df(e)))
+        self.assertEqual(e.n_docs, 4)
+        self.assertEqual(e.df_max_id, 4)
+
+    def test_full_pass_runs_once_the_full_sync_interval_passes(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        with patch.object(e.ko, 'ensure_current', wraps=e.ko.ensure_current) as full:
+            e._sync_now()
+        full.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()
