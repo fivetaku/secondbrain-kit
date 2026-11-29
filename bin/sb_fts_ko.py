@@ -127,7 +127,9 @@ def _synchronize(index_path: Optional[str], db_path: Optional[str], full: bool,
         raise ValueError('Source and index must be different files')
     target.parent.mkdir(parents=True, exist_ok=True)
     with (target.parent / (target.name + '.lock')).open('a') as lock:
-        _flock(lock, sb_lock.LOCK_EX)
+        # 회수 훅은 기본 10초로 빨리 포기하고, 야간 배치는 SB_KO_LOCK_TIMEOUT 으로 길게 기다린다
+        # (PC가 깨어날 때 koindex 시간 작업과 동시에 시작돼 10초 잠금 대기에 실패했다, 2026-11-28·29).
+        _flock(lock, sb_lock.LOCK_EX, float(os.environ.get('SB_KO_LOCK_TIMEOUT') or 10))
         # Read the source only after acquiring the lock, including on cache hits.
         with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, \
                 closing(open_index(str(target))) as dst:

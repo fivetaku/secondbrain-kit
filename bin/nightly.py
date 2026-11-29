@@ -98,7 +98,8 @@ def _apply_overrides(stages: List[Stage]) -> List[Stage]:
 
 def _child_env() -> Dict[str, str]:
     # UTF-8 stdio so Korean JSON output does not crash on a cp949/cp1252 Windows console/log.
-    return {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
+    # SB_KO_LOCK_TIMEOUT: ko-index 가 시간 작업(koindex)과 겹쳐도 잠금을 기다렸다 이어서 돈다.
+    return {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', 'SB_KO_LOCK_TIMEOUT': '300'}
 
 
 def _write_status(path: Path, data: Dict[str, Any]) -> None:
