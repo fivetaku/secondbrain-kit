@@ -838,7 +838,14 @@ def _launchd(name, argv, when) -> None:
 
 def _schtasks(name, argv, when) -> None:
     task = 'secondbrain-kit\\' + name
-    cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
+    # python.exe 는 콘솔 프로그램이라 작업 스케줄러가 돌릴 때마다 검은 창이 떴다(이슈 #12). 창 없는 pythonw.exe 로
+    # bin/sb_task.py 를 돌리면 작업은 숨은 콘솔에서 돌고 출력은 logs/<잡>.task.log 에 남는다. /TR 은 261자 제한이라 스크립트는 키트 기준 경로로 넘긴다.
+    pyw = VPY.with_name('pythonw.exe')
+    if DRY or pyw.exists():
+        cmd = '"%s" "%s" %s %s' % (pyw, KIT / 'bin' / 'sb_task.py', name, ' '.join(argv))
+    else:
+        WARNINGS.append('venv 에 pythonw.exe 가 없어 %s 작업을 python.exe 로 등록 — 실행마다 콘솔 창이 뜨고 로그가 남지 않음' % name)
+        cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
     if 'interval' in when:
         sched = ['/SC', 'HOURLY', '/MO', str(max(1, when['interval'] // 3600))]
     elif 'weekday' in when:

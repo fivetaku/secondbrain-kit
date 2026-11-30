@@ -705,6 +705,33 @@ class LaunchdPlistTest(unittest.TestCase):
             self.assertIn(str(home / 'a&b <kit>' / 'bin/nightly.py'), strings)
 
 
+class SchtasksCommandTest(unittest.TestCase):
+    def _tr(self, scripts: Path, kit: Path) -> str:
+        calls = []
+        with mock.patch.object(inst, 'VPY', scripts / 'python.exe'), mock.patch.object(inst, 'KIT', kit), \
+                mock.patch.object(inst, 'DRY', False), \
+                mock.patch.object(inst, 'run', side_effect=lambda argv, **kw: calls.append(argv)):
+            inst._schtasks('koindex', ['bin/sb_fts_ko.py', 'build'], {'interval': 3600})
+        return calls[0][calls[0].index('/TR') + 1]
+
+    def test_runs_through_windowless_launcher(self):
+        # 이슈 #12: python.exe 를 직접 걸면 실행마다 콘솔 창이 떴다 — pythonw.exe 로 sb_task.py 를 거쳐 돈다
+        with tempfile.TemporaryDirectory() as d:
+            scripts, kit = Path(d) / 'Scripts', Path(d) / 'kit'
+            scripts.mkdir()
+            (scripts / 'pythonw.exe').write_text('')
+            tr = self._tr(scripts, kit)
+        self.assertEqual(tr, '"%s" "%s" koindex bin/sb_fts_ko.py build'
+                         % (scripts / 'pythonw.exe', kit / 'bin' / 'sb_task.py'))
+
+    def test_without_pythonw_keeps_console_python_and_warns(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(inst, 'WARNINGS', []):
+            scripts, kit = Path(d) / 'Scripts', Path(d) / 'kit'
+            tr = self._tr(scripts, kit)
+            self.assertTrue(any('pythonw.exe' in w for w in inst.WARNINGS))
+        self.assertEqual(tr, '"%s" "%s" build' % (scripts / 'python.exe', kit / 'bin/sb_fts_ko.py'))
+
+
 class AppServerTimeoutTest(unittest.TestCase):
     def test_call_times_out_when_server_is_silent(self):
         with tempfile.TemporaryDirectory() as d:
