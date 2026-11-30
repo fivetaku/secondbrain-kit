@@ -263,8 +263,9 @@ def check_recall_smoke():
         return rec('❌', '회수 훅 실동작', '실행 실패: %s' % e)
     ok = 'sb timeline' in ctx
     took = time.time() - t0
-    if took > 10:   # 훅 제한 시간(15초)에 가까우면 결과가 버려질 수 있다 — 프로세스 기동이 느린 PC
-        rec('⚠', '회수 훅 소요 시간', '%.1f초 — 제한 15초에 근접(백신 검사·저전력 모드 확인)' % took)
+    if took > install.HOOK_TIMEOUT * 2 / 3:   # 훅 제한 시간에 가까우면 결과가 버려질 수 있다 — 프로세스 기동이 느린 PC
+        rec('⚠', '회수 훅 소요 시간', '%.1f초 — 제한 %d초에 근접(백신 검사·저전력 모드 확인)'
+            % (took, install.HOOK_TIMEOUT))
     rec('✅' if ok else '❌', '회수 훅 실동작', '한국어 프롬프트 → 회수 주입 정상' if ok else '한국어 프롬프트에 주입 없음(인코딩 확인)')
 
 

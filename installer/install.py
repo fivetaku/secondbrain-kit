@@ -626,15 +626,20 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
     hooks.setdefault(event, []).append(group)
 
 
+# 세션 시작·회수 훅의 실행 제한(초). 저사양 윈도우에서 파이썬 기동만 2~9초(2026-09-27 8초→15초)이고, 회수 훅 안의 대기는
+# recalld 5초(2026-11-22 3→5초) + 워커 폴백 3초다. 15초는 여유가 없어, claude-mem 워커 콜드부팅이 CPU·디스크를 같이 쓰는 순간에는
+# 넘겨서 결과가 통째로 버려졌다(실패 안내도 못 남단다, 이슈 #12). 훅 안의 대기는 따로 끊기므로 평소 속도는 그대로다.
+HOOK_TIMEOUT = 30
+
+
 def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
     cur = read_json(path)
     hooks = _strip_ours(cur.get('hooks', {}))
     _add(hooks, 'SessionStart', 'startup|resume|clear|compact',
-         py_cmd('hooks/session_context.py', '--harness', 'claude'), 15)
-    # 15초: 저사양 윈도우에서 프로세스 기동만 2~9초 걸려 8초면 결과가 버려졌다(2026-09-27)
-    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), 15)
+         py_cmd('hooks/session_context.py', '--harness', 'claude'), HOOK_TIMEOUT)
+    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), HOOK_TIMEOUT)
     # 도구 실패 시 같은 오류를 다룬 과거 기록 회수(세션 해시로 on/control 무작위 대조, 2026-10-21)
     if claude_version() >= MIN_CLAUDE_FOR_FAILURE_HOOK:
         _add(hooks, 'PostToolUseFailure', None, py_cmd('hooks/sb_error_recall.py'), 8)
@@ -693,8 +698,8 @@ def codex_setup(args, tools) -> None:
     for event, matcher, arg, timeout in CODEX_CAPTURE:
         _codex_add(hooks, event, matcher, 'hooks/codex_hook.py', [arg], timeout)
     _codex_add(hooks, 'SessionStart', 'startup|resume|clear|compact|fork', 'hooks/session_context.py',
-               ['--harness', 'codex'], 15)
-    _codex_add(hooks, 'UserPromptSubmit', None, 'hooks/sb_recall.py', ['codex'], 15)
+               ['--harness', 'codex'], HOOK_TIMEOUT)
+    _codex_add(hooks, 'UserPromptSubmit', None, 'hooks/sb_recall.py', ['codex'], HOOK_TIMEOUT)
     cur['hooks'] = hooks
     write_json(path, cur)
     # 7-3 신뢰 등록(해시) + 플러그인 훅 끄기 — Codex 는 신뢰되지 않은 훅을 실행하지 않는다
@@ -833,7 +838,14 @@ def _launchd(name, argv, when) -> None:
 
 def _schtasks(name, argv, when) -> None:
     task = 'secondbrain-kit\\' + name
-    cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
+    # python.exe 는 콘솔 프로그램이라 작업 스케줄러가 돌릴 때마다 검은 창이 떴다(이슈 #12). 창 없는 pythonw.exe 로
+    # bin/sb_task.py 를 돌리면 작업은 숨은 콘솔에서 돌고 출력은 logs/<잡>.task.log 에 남는다. /TR 은 261자 제한이라 스크립트는 키트 기준 경로로 넘긴다.
+    pyw = VPY.with_name('pythonw.exe')
+    if DRY or pyw.exists():
+        cmd = '"%s" "%s" %s %s' % (pyw, KIT / 'bin' / 'sb_task.py', name, ' '.join(argv))
+    else:
+        WARNINGS.append('venv 에 pythonw.exe 가 없어 %s 작업을 python.exe 로 등록 — 실행마다 콘솔 창이 뜨고 로그가 남지 않음' % name)
+        cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
     if 'interval' in when:
         sched = ['/SC', 'HOURLY', '/MO', str(max(1, when['interval'] // 3600))]
     elif 'weekday' in when:

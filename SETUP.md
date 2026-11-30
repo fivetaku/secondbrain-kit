@@ -136,7 +136,9 @@ Codex만 쓰는 PC(Claude 구독 없음)라면 설치 전에 관측 요약 LLM�
 | `chroma-mcp 기동 ❌` (pydantic·ImportError) | 벡터 동기화가 멈춘 상태다. `./install.sh`를 다시 실행해 고정 도구를 깔고 `--doctor`로 확인. 밀린 벡터는 claude-mem 워커가 다시 뜰 때 채워진다 |
 | `Chroma 잠금 ⚠` (로그에 `already owned by PID`·`connection in backoff`가 많음) | claude-mem 워커와 다른 프로세스가 같은 Chroma 폴더를 잡고 있어 벡터 동기화가 밀리는 상태다(윈도우에서 자주 보였다). Claude·Codex 세션을 모두 닫고 남은 chroma-mcp·uvx 프로세스를 끈 뒤(맥 `ps ax \| grep -i chroma-mcp`, 윈도우 `tasklist \| findstr /i "uvx chroma"`) `sb health --fix`나 새 세션으로 워커를 다시 띄운다. 원인 조사 상태는 `docs/windows-chroma-lock.md` |
 | `디스크 사용 ⚠` | 키트가 쌓는 실험 사본(`~/.secondbrain/local`)·벡터 스냅샷(`index/chroma-snapshot`·`chroma-recalld`)·claude-mem 백업 DB 합계가 5GB를 넘었다. 자동으로 지우지 않는다. 실험 사본과 오래된 백업은 확인 뒤 지우거나 옮기고, 스냅샷은 회수 서버를 끈 뒤 지우면 다음 검색 때 다시 만들어진다. 경고선은 `SB_DOCTOR_DISK_WARN_GB` |
-| `claude-mem 버전 ⚠` (15.x 등 검증 범위 밖) | 막지는 않는다. 키트는 13.24.23~13.34.2에서 캡처까지 확인했고, 그 밖의 판은 `docs/windows-chroma-lock.md`의 '15.x 확인 범위'를 본다. 문제가 생기면 권장판(`python bin/sb_claude_mem.py`의 `recommended`)으로 맞춘다 |
+| `claude-mem 버전 ⚠` (15.x 등 검증 범위 밖) | 막지는 않는다. 키트는 13.24.23~13.34.2에서 캡처까지 확인했고, 그 밖의 판은 `docs/windows-chroma-lock.md`의 '15.x 확인 범위'를 본다. 문제가 생기면 권장판(`python bin/sb_claude_mem.py`의 `recommended`)으로 맞춘다. 세션 시작 브리핑은 판이 바뀐 뒤 첫 세션에만 이 경고를 띄우고, doctor·`sb health`는 계속 보여 준다 |
+| 세션마다 `claude-mem: its classic.SessionStart hook was skipped. "cc-plugin-sec-default" runs first ...` 알림 (Team·Enterprise 계정) | 동작에는 문제가 없다. claude-mem 17.x는 세션 시작 때 로고 카드를 그리는 모듈 훅(`classic.SessionStart`·`session.append`)을 둔다. 조직 계정에서는 Claude Code 내장 보안 플러그인 `cc-plugin-sec-default`가 이 이벤트를 개인이 설치한 플러그인에게 넘기지 않아 카드만 안 뜨는 것이다. 기록 캡처는 claude-mem의 일반 훅(hooks.json)이, 키트 브리핑·회수는 `settings.json` 훅이 맡아 영향을 받지 않는다. 알림을 끄는 claude-mem 설정은 없다. 캡처가 의심되면 doctor의 캡처 점검을 본다 |
+| 윈도우 자동 작업(koindex·nightly) 결과 | 출력은 `~/.secondbrain/logs/<작업>.task.log`에 남는다. 예전 판으로 등록해 매시간 콘솔 창이 뜨면 설치기를 다시 돌린다(창 없는 `pythonw.exe` 실행기로 다시 등록한다) |
 | `캡처 codex ℹ` | 셋업에서 쓰지 않는다고 답한 에이전트의 캡처가 오래 끊긴 것은 정보로만 보여 준다. 쓰기 시작하면 `sb setup answer --agents ...`로 답을 고친다 |
 | 세션 시작 브리핑이 안 뜸 | 정상일 수 있다 — 확정 사실·미결이 하나도 없으면 아무것도 넣지 않는다 |
 | 전부 되돌리고 싶음 | `./install.sh --uninstall` (기록 데이터는 남김) |

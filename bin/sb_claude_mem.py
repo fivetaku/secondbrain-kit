@@ -34,7 +34,9 @@ TESTED = ('13.24.23', '13.34.2')
 #   15.18.3 (2026-11-16): npm 패키지의 SessionStore 마이그레이션으로 격리 홈에 빈 DB(schema 75)를 만들고 FTS 정의를
 #   더해 키트의 DB 읽기 25곳(sb_search·sb_health·consolidate·sb_vault·sb_sources·sb_pii_sweep·sb_fts_ko·훅·doctor 등)을
 #   돌려 모두 통과. restart 명령·/api/health pid·기동 백필·/api/memory/save 본문 형식은 정적 대조로 확인.
-READ_CHECKED = ('15.18.3',)
+#   17.0.2 (2026-11-30, 이슈 #12): 같은 방법. 키트가 읽는 표의 열·FTS·트리거가 15.18.3 과 같고 워커 인자도 같다.
+#   /api/health 에서 workerPath 가 빠졌고(키트는 pid 만 씁) /api/memory/save 가 경로형 project 를 정규화한다(키트는 이름형만 보냄).
+READ_CHECKED = ('15.18.3', '17.0.2')
 PYDANTIC_PIN = 'pydantic<2.14'
 # 파싱 실패 시 기본값 = 권장판의 워커 인자
 FALLBACK_WITH = ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9']

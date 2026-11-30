@@ -146,7 +146,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 - 형태소 색인과 벡터 스냅샷을 합친 뒤 관련도 문턱을 넘는 결과만 주입한다(질의 명사가 1위 기록에 3개 이상, 또는 2개 이상이면서 질의의 60% 이상 일치. 겹친 단어 중 드문 단어가 하나는 있어야 한다).
 - 재순위(선택): venv에 `sentence-transformers`가 있고 재순위 모델(기본 `nlpai-lab/KURE-Reranker-nano`)이 로컬 캐시에 있을 때만 켜진다. 키트는 둘 다 설치하지 않으며, 없으면 합친 순위를 그대로 쓴다.
 - 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 질의가 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
-- 대기 시간: 프롬프트별 회수는 서버 응답을 3초(`SB_RECALLD_TIMEOUT`) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
+- 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
 
 ### 오류 시점 회수
 
@@ -187,7 +187,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_TRACE` | `1` | `0`이면 단계별 계측(`logs/recall.jsonl`의 `trace`·`skip`·`recalld`·`backend`와 건너뜀 줄, `logs/injection.jsonl`의 층별 필드)을 남기지 않는다. 주입 동작은 어느 쪽이든 같다 |
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
-| `SB_RECALLD_TIMEOUT` | `3` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 15초). 0 이하나 숫자가 아니면 3 |
+| `SB_RECALLD_TIMEOUT` | `5` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 30초). 0 이하나 숫자가 아니면 5 |
 | `SB_RECALLD_PORT` | `37791` | 상주 회수 서버 포트 |
 | `SB_RECALLD_URL` | 없음 | 오류 시점 회수와 `sb context`가 쓸 회수 서버 주소(없으면 `http://127.0.0.1:<SB_RECALLD_PORT>`). 프롬프트별 회수는 이 값을 쓰지 않는다 |
 | `SB_RECALLD_IDLE_HOURS` | `6` | 이 시간 동안 질의가 없으면 서버가 스스로 꺼진다 |
@@ -257,4 +257,4 @@ codex plugin remove claude-mem@claude-mem-local
 
 - macOS: 전체 테스트 423개 통과(스킵 4, 2026-10-30), 격리 홈에서 실제 설치·재설치(멱등)·제거·doctor 확인, 실제 Codex 세션 캡처와 exec 제외 확인.
 - Windows: 코드 경로(잠금·프로세스 종료·경로·스케줄러·Codex `commandWindows`)는 작성했지만 **실기기 미검증**. 처음 설치하는 Windows에서는 `--doctor` 결과를 꼭 확인할 것. Windows에서 Chroma 잠금 충돌(`already owned by PID`)이 보이면 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md). 사용자 폴더 이름에 공백이 있으면 Codex는 2026-07 이후 버전(0.15x)이어야 훅이 돈다.
-- claude-mem 15.18.3: 키트의 DB 읽기 경로만 확인했다(캡처·벡터 동기화 미확인). 캡처까지 확인한 범위는 13.24.23~13.34.2. 자세한 내용은 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md)의 '15.x 확인 범위'.
+- claude-mem 15.18.3·17.0.2: 키트의 DB 읽기 경로만 확인했다(캡처·벡터 동기화 미확인). 캡처까지 확인한 범위는 13.24.23~13.34.2. 자세한 내용은 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md)의 '15.x 확인 범위'.
