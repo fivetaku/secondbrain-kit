@@ -172,7 +172,30 @@ def correction_lines(cwd: str) -> list:
     return out
 
 
-def health_line() -> str:
+def _quiet_seen_version(result: dict, raw: dict) -> None:
+    """claude-mem 판이 키트 검증 범위 밖이라는 경고는 그 판으로 바뀐 뒤 첫 세션에만 띄운다. 판은 세션마다 그대로라
+    같은 줄이 매번 뜨면 같은 줄에 새로 생긴 경고가 묻힌다(이슈 #12: 17.0.2 자동 업그레이드 뒤 매 세션 경고).
+    doctor 와 `sb health` 는 계속 보여 준다. 본 판은 logs/claude-mem-version-noticed 에 남기되, 사람이 보지 않는 세션
+    (claude -p·SDK·관찰기·자동화)은 본 것으로 치지 않는다 — 업그레이드 직후 그런 세션이 먼저 돌면 사람은 경고를 못 본다."""
+    v = result.get('claude-mem-version') or {}
+    if v.get('ok') is not False or not v.get('version') or exposure_skip_reason(raw):
+        return
+    import sb_config
+    path = Path(sb_config.sb_path('logs', 'claude-mem-version-noticed'))
+    try:
+        if path.read_text(encoding='utf-8').strip() == v['version']:
+            del result['claude-mem-version']
+            return
+    except OSError:
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(v['version'], encoding='utf-8')
+    except OSError:
+        pass
+
+
+def health_line(raw: dict) -> str:
     """기록층 건강 점검 — 문제가 있으면 경고 한 줄, 고칠 수 있으면 백그라운드 자동 복구(sb_health --fix)."""
     if os.environ.get('SB_HEALTH', '1') == '0':
         return ''
@@ -181,6 +204,7 @@ def health_line() -> str:
     # 훅은 읽기만 한다(health.json 은 --fix·CLI·야간 배치가 쓴다). 워커는 claude-mem 자체 훅이 지금 띄우는 중이라 빼고 본다.
     # 회수 자가 시험도 세션 시작엔 서버가 막 뜨는 중이라 빼고, 직전 점검(야간 배치·CLI)의 결과가 실패면 그걸 알린다.
     result = sb_health.run_checks(worker=False, recall=False)
+    _quiet_seen_version(result, raw)
     last = sb_health.load_last().get('recall') or {}
     if last.get('ok') is False and last.get('msg'):
         result['recall'] = {'ok': False, 'msg': last['msg'] + ' (직전 점검)', 'fix': last.get('fix')}
@@ -346,7 +370,7 @@ def main() -> None:
     if corr:
         text = (text + '\n\n' + '\n'.join(corr)).strip()
     try:
-        warn = health_line()
+        warn = health_line(raw)
     except Exception:  # noqa: BLE001 — 점검 실패가 세션 시작을 막으면 안 된다
         warn = ''
     if warn:

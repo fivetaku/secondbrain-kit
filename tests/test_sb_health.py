@@ -157,6 +157,30 @@ class HealthTests(unittest.TestCase):
         with patch.object(sb_claude_mem, 'installed_version', return_value=None):
             self.assertTrue(sb_health.check_claude_mem_version()['ok'])   # 미설치는 다른 점검(worker)이 잡는다
 
+    def test_session_start_warns_once_per_claude_mem_version(self) -> None:
+        # 이슈 #12: 범위 밖 판이라는 경고가 매 세션 떴다 — 판이 바뀐 뒤 첫 세션에만 띄운다
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('sc_version_notice', str(BIN.parent / 'hooks' / 'session_context.py'))
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+
+        def session(version):
+            r = {'claude-mem-version': {'ok': False, 'version': version, 'msg': 'claude-mem %s 범위 밖' % version},
+                 'nightly': {'ok': False, 'msg': '야간 배치 실패'}}
+            sc._quiet_seen_version(r, {})
+            return sb_health.warning_line(r)
+
+        with patch.dict(os.environ, {'CLAUDE_MEM_INTERNAL': '1'}):   # 사람이 보지 않는 세션은 본 것으로 치지 않는다
+            self.assertIn('17.0.2', session('17.0.2'))
+        with patch.dict(os.environ):
+            for key in ('CLAUDE_MEM_INTERNAL', 'SB_RECALL', 'CLAUDE_CODE_ENTRYPOINT'):
+                os.environ.pop(key, None)
+            self.assertIn('17.0.2', session('17.0.2'))
+            second = session('17.0.2')
+            self.assertNotIn('17.0.2', second)
+            self.assertIn('야간 배치 실패', second)   # 다른 경고는 그대로 뜬다
+            self.assertIn('17.1.0', session('17.1.0'))   # 판이 바뀌면 다시 한 번
+
     def restart_with(self, pids, up: bool = True):
         """재시작 전후 /api/health pid 를 pids 순서로 돌려주며 restart_worker 를 부른다."""
         root = self.home / 'plugin'

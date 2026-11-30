@@ -1,6 +1,7 @@
-"""claude-mem 15.18.3 스키마에서 키트의 DB 읽기 경로가 그대로 도는지(fixtures/claude-mem/schema-15.18.3.sql).
+"""claude-mem 15.18.3·17.0.2 스키마에서 키트의 DB 읽기 경로가 그대로 도는지(fixtures/claude-mem/schema-<판>.sql).
 
 픽스처는 npm 패키지의 SessionStore 마이그레이션으로 만든 빈 DB에서 뽑은 표 정의다. 행은 모두 가짜다.
+같은 읽기 경로 묶음(_SchemaReadPaths)을 판마다 SCHEMA 만 바꿔 돌린다.
 """
 import contextlib
 import json
@@ -25,14 +26,16 @@ import sb_search  # noqa: E402
 import sb_sources  # noqa: E402
 import sb_vault  # noqa: E402
 
-SCHEMA = ROOT / 'tests' / 'fixtures' / 'claude-mem' / 'schema-15.18.3.sql'
+FIXTURES = ROOT / 'tests' / 'fixtures' / 'claude-mem'
 
 
 def _iso(ms: int) -> str:
     return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(ms / 1000))
 
 
-class Schema15Tests(unittest.TestCase):
+class _SchemaReadPaths:
+    SCHEMA: Path
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -40,7 +43,7 @@ class Schema15Tests(unittest.TestCase):
         old = int(time.time() * 1000) - 3 * 86400000
         cls.old = old
         with contextlib.closing(sqlite3.connect(cls.db)) as db:
-            db.executescript(SCHEMA.read_text(encoding='utf-8'))
+            db.executescript(cls.SCHEMA.read_text(encoding='utf-8'))
             db.execute('INSERT INTO sdk_sessions(content_session_id, memory_session_id, project, platform_source, '
                        'started_at, started_at_epoch, status, cwd) VALUES (?,?,?,?,?,?,?,?)',
                        ('cs-1', 'ms-1', 'demo', 'claude', _iso(old), old, 'completed', '/tmp/fake/demo'))
@@ -66,7 +69,7 @@ class Schema15Tests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_fixture_is_15x_shape(self):
+    def test_fixture_has_kit_columns(self):
         with contextlib.closing(sqlite3.connect(self.db)) as db:
             cols = {r[1] for r in db.execute('PRAGMA table_info(observations)')}
             scols = {r[1] for r in db.execute('PRAGMA table_info(sdk_sessions)')}
@@ -108,12 +111,20 @@ class Schema15Tests(unittest.TestCase):
         self.assertEqual(r['indexed'], 3)
 
     def test_relabel_update_keeps_fts_triggers(self):
-        # 15.x 의 FTS 트리거(observations_au)가 키트의 project 변경과 충돌하지 않는다
+        # 15.x·17.x 의 FTS 트리거(observations_au)가 키트의 project 변경과 충돌하지 않는다
         with contextlib.closing(sqlite3.connect(self.db)) as db:
             db.execute('UPDATE observations SET project=? WHERE id=?', ('x', 1))
             n = db.execute('SELECT count(*) FROM observations_fts WHERE observations_fts MATCH ?', ('"keyword"',)).fetchone()[0]
             db.rollback()
         self.assertEqual(n, 3)
+
+
+class Schema15Tests(_SchemaReadPaths, unittest.TestCase):
+    SCHEMA = FIXTURES / 'schema-15.18.3.sql'
+
+
+class Schema17Tests(_SchemaReadPaths, unittest.TestCase):
+    SCHEMA = FIXTURES / 'schema-17.0.2.sql'
 
 
 class ReadCheckedTests(unittest.TestCase):
@@ -132,12 +143,21 @@ class ReadCheckedTests(unittest.TestCase):
         with mock.patch.object(sb_claude_mem, 'installed_version', return_value='15.19.0'):
             self.assertNotIn('읽기 경로만', sb_health.check_claude_mem_version()['msg'])
 
+    def test_17_read_checked(self):
+        self.assertFalse(sb_claude_mem.in_tested('17.0.2'))
+        self.assertTrue(sb_claude_mem.read_checked('17.0.2'))
+        self.assertFalse(sb_claude_mem.read_checked('17.0.3'))
+        with mock.patch.object(sb_claude_mem, 'installed_version', return_value='17.0.2'):
+            self.assertIn('읽기 경로만', sb_health.check_claude_mem_version()['msg'])
+
     def test_worker_args_parse(self):
-        text = (ROOT / 'tests' / 'fixtures' / 'claude-mem' / '15.18.3.cjs').read_text(encoding='utf-8')
-        withs, ver, ok = sb_claude_mem.parse_worker_spec(text)
-        self.assertTrue(ok)
-        self.assertEqual(withs, ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9', 'pydantic<2.14'])
-        self.assertEqual(ver, '0.2.6')
+        for v in ('15.18.3', '17.0.2'):
+            with self.subTest(v=v):
+                text = (FIXTURES / ('%s.cjs' % v)).read_text(encoding='utf-8')
+                withs, ver, ok = sb_claude_mem.parse_worker_spec(text)
+                self.assertTrue(ok)
+                self.assertEqual(withs, ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9', 'pydantic<2.14'])
+                self.assertEqual(ver, '0.2.6')
 
 
 if __name__ == '__main__':
