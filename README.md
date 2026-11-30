@@ -188,6 +188,9 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
 | `SB_RECALLD_TIMEOUT` | `5` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 30초). 0 이하나 숫자가 아니면 5 |
+| `SB_RECALL_ORDER` | `date` | 회수 주입 순서. `date`는 같은 프로젝트 먼저, 그 안에서 날짜 최신순. `relevance`는 회수 서버의 관련도 순서를 지키고 같은 프로젝트만 앞으로(실험, 측정 뒤 기본값 결정) |
+| `SB_RECALL_ROOT_PROJECT` | `0` | `1`이면 하위 폴더에서 연 세션도 워크스페이스 루트(경로 별칭 → `.git`·`CLAUDE.md`·`AGENTS.md`가 있는 폴더) 이름으로 회수하고 `sb save`도 그 이름으로 저장한다(실험) |
+| `SB_RECALLD_INTENT_MODE` | `shadow` | 질의 의도 판정기(`bin/sb_intent.py`). 모델 파일이 있을 때만 켜지고, `shadow`는 점수만 기록하며 `enforce`일 때만 '일 질문이 아닌' 프롬프트의 주입을 막는다 |
 | `SB_RECALLD_PORT` | `37791` | 상주 회수 서버 포트 |
 | `SB_RECALLD_URL` | 없음 | 오류 시점 회수와 `sb context`가 쓸 회수 서버 주소(없으면 `http://127.0.0.1:<SB_RECALLD_PORT>`). 프롬프트별 회수는 이 값을 쓰지 않는다 |
 | `SB_RECALLD_IDLE_HOURS` | `6` | 이 시간 동안 질의가 없으면 서버가 스스로 꺼진다 |

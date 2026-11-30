@@ -73,6 +73,14 @@ def detect_client(raw_stdin_json):
 
 
 def claude_mem_project(session_id: str, cwd: str) -> str:
+    if os.environ.get("SB_RECALL_ROOT_PROJECT", "0") == "1":
+        # PR #11: 하위 폴더 세션도 워크스페이스 루트 이름으로(경로 별칭 → .git·CLAUDE.md·AGENTS.md 루트 → 폴더 이름).
+        # 작성자 측정(옛 main, 하위 폴더 프롬프트 88개) 주입률 0.26 → 0.61. 지금 코드에서는 아직 재지 않아 기본은 끈다.
+        try:
+            import sb_scope
+            return sb_scope.memory_project(cwd)
+        except Exception:
+            pass
     fallback = hook_project(cwd)   # DB·git 둘 다 못 쓰면 claude-mem 꼬리표 규칙(홈 표기 통일 포함)
     try:
         db = sb_config.claude_mem_db()
@@ -775,6 +783,12 @@ def hook_project(cwd) -> str:
         return os.path.basename(os.path.normpath(c))
 
 
+# 회수 순서(PR #11). date: 같은 프로젝트(문턱 통과) 먼저, 그 안에서 날짜 최신순 — 기본, 지금까지의 동작.
+# relevance: 서버 관련도 순서를 지키고 같은 프로젝트만 앞으로(안정 정렬). 작성자 끝단 평가(옛 main 기준, 업무 질의 120)
+# 정답@3 0.17 → 0.47 — 지금 회수 코드에서는 아직 재지 않아 기본은 끈다.
+ORDER = os.environ.get("SB_RECALL_ORDER", "date")
+
+
 def refine(items, prompt: str, project: str):
     drop = superseded_ids()
     want_brief = bool(BRIEF_PROMPT.search(prompt))
@@ -796,9 +810,12 @@ def refine(items, prompt: str, project: str):
     # 같은 주제면 최신판이 먼저 — 상위 N건만 요지가 붙으므로 낡은 판이 요지를 차지하지 않게(2026-10-05)
     # 같은 프로젝트 우대는 그 기록 자체가 관련도 문턱을 넘을 때만(recalld 'pass'). 문턱 밖 같은 프로젝트 기록이
     # 관련 높은 다른 프로젝트 기록을 밀어내던 문제(11-16 검토 P1). worker 결과에는 'pass' 가 없어 예전처럼 우대한다.
-    out.sort(key=lambda it: (bool(pkey) and it.get("pass", True) is not False
-                             and norm_project(it.get("project") or "") == pkey, it.get("_d", "")),
-             reverse=True)
+    def same(it):
+        return bool(pkey) and it.get("pass", True) is not False and norm_project(it.get("project") or "") == pkey
+    if ORDER == "relevance":
+        out.sort(key=lambda it: not same(it))
+    else:
+        out.sort(key=lambda it: (same(it), it.get("_d", "")), reverse=True)
     return out
 
 

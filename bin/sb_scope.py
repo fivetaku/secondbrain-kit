@@ -229,6 +229,41 @@ def resolve_scope_id(cwd: Optional[str] = None, aliases: Optional[Dict[str, List
     return real, 'realpath', real
 
 
+ROOT_MARKERS = ('.git', 'CLAUDE.md', 'AGENTS.md')
+
+
+def memory_project(cwd: Optional[str] = None, aliases: Optional[Dict[str, List[str]]] = None) -> str:
+    """claude-mem project 이름(폴더 이름 이름공간)을 워크스페이스 루트 기준으로 정한다.
+    하위 폴더(예: <ws>/dash)에서 연 세션도 루트 이름으로 회수하게 — 폴더 이름만 쓰면 하위 폴더 세션은
+    그 이름의 기록이 거의 없어 회수가 비었다(2026-11-15 점검: 하위폴더 주입률 9% vs 루트 64%).
+    순서: 경로 별칭 키 → cwd에서 위로 올라가며 처음 만나는 루트 표식(.git·CLAUDE.md·AGENTS.md) 폴더 이름(홈 폴더 제외) → cwd 이름."""
+    real = os.path.realpath(cwd or os.getcwd())
+    real_cmp = os.path.normcase(real)
+    table = _load_aliases() if aliases is None else aliases
+    best: Tuple[int, Optional[str]] = (-1, None)
+    for key, entries in table.items():
+        for e in entries:
+            if is_path_entry(e):
+                p = _norm_path(e)
+                if path_within(real_cmp, p) and len(p) > best[0]:
+                    best = (len(p), key)
+    if best[1]:
+        return best[1]
+    home = os.path.normcase(os.path.realpath(os.path.expanduser('~')))
+    cur = real
+    while True:
+        cur_cmp = os.path.normcase(cur)
+        if cur_cmp == home:
+            break
+        if any(os.path.exists(os.path.join(cur, m)) for m in ROOT_MARKERS):
+            return os.path.basename(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.basename(os.path.normpath(real))
+
+
 def require_scope(scope_id: Optional[str]) -> str:
     """쓰기 경로용: scope_id 가 비었으면 거부. 'global' 은 명시적 전역 의사표시로 허용."""
     if not scope_id or not str(scope_id).strip():

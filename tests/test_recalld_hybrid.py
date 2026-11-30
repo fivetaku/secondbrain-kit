@@ -319,3 +319,34 @@ class IncrementalSyncTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class IntentModeTests(unittest.TestCase):
+    LEX = [(10, -9.0, 'work', '거래처 단가 계약 갱신'), (11, -5.0, 'work', '거래처 메모')]
+
+    def run_mode(self, mode):
+        e, patches = engine(self.LEX, [(10, 0.9)], order=[10, 11], texts={10: 'a', 11: 'b'})
+        e.vectors.embed.return_value = [1.0, 0.0]
+        e.intent = {'w': [-1.0, 0.0], 'b': 0.0, 'threshold': 0.0}   # 이 질의는 '일 질문 아님'(점수 -1)
+        env = {'SB_RECALLD_INTENT_MODE': mode} if mode else {}
+        patches.append(patch.dict(os.environ, env))
+        for p in patches:
+            p.start()
+        try:
+            if not mode:
+                os.environ.pop('SB_RECALLD_INTENT_MODE', None)
+            return e.recall('거래처 단가 계약 어떻게 됐어', '', 5)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_shadow_is_default_and_only_records(self) -> None:
+        d = self.run_mode(None)
+        self.assertTrue(d['gate']['pass'])
+        self.assertTrue(d['gate']['intent_block'])
+        self.assertLess(d['gate']['intent'], 0)
+
+    def test_enforce_blocks(self) -> None:
+        d = self.run_mode('enforce')
+        self.assertFalse(d['gate']['pass'])
+        self.assertTrue(d['gate']['intent_block'])
