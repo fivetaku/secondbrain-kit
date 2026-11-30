@@ -282,6 +282,18 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertIn('sync failed', err.getvalue())
         self.assertIn('locked', err.getvalue())
 
+    def test_each_sync_logs_mode_rows_start_and_duration(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        self.insert((2, '회수 지연을 재었다'))
+        e.last_sync = 0.0
+        import io
+        import re
+        err = io.StringIO()
+        with patch.object(sys, 'stderr', err):
+            e._sync_now()
+        self.assertRegex(err.getvalue(), re.compile(r'sb_recalld: sync mode=append rows=1 start=\d+\.\d took=\d+\.\d+s'))
+
     def test_failed_full_pass_waits_for_the_next_interval(self) -> None:
         self.insert((1, '검색 색인을 개선했다'))
         e = sb_recalld.Engine()
