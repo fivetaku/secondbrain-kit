@@ -9,7 +9,8 @@
 Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) ─┐
                 └→ claude-mem worker(127.0.0.1:<포트>) → LLM이 도구 사용을 '관측'으로 요약
 저장   ~/.claude-mem/claude-mem.db + ~/.claude-mem/chroma (bge-m3-ko via Ollama /v1)
-파생   ~/.secondbrain/index/ko_fts.sqlite (한국어 색인), index/chroma-snapshot
+파생   ~/.secondbrain/index/ko_fts.sqlite (한국어 색인), index/chroma-snapshot,
+       index/chroma-recalld·chroma-recalld-b (회수 서버 벡터 두 칸: 하루 1회 3~6시에 쉬는 칸으로 새로 떠 바꿔 끼움, 실패하면 이전 칸 유지)
 상태   ~/.secondbrain/state.db (확정 사실: 제안→검증→채택), ~/.secondbrain/loops (미결), ~/.secondbrain/rules (규칙층, 생성물)
 회수   bin/sb_recalld.py 상주 회수 서버(127.0.0.1:37791, 형태소 색인+벡터, 재순위는 패키지·모델이 있을 때만). 세션 시작·sb recall 때 뜨고 6시간 유휴면 종료
 주입   hooks/session_context.py (세션 시작 브리핑·기록층 경고·못 알린 교정 후보), hooks/sb_recall.py (프롬프트별 ID·제목, 교정 감지 판정기 기동),

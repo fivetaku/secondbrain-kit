@@ -416,6 +416,33 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(metadata.read_bytes(), preserved)
         self.assertEqual((self.snapshot / "segment" / "data.bin").read_bytes(), b"segment data")
 
+    def test_snapshot_source_waits_busy_timeout_and_writes_given_slot(self) -> None:
+        self.chroma.mkdir()
+        with contextlib.closing(sqlite3.connect(self.chroma / "chroma.sqlite3")) as connection:
+            connection.execute("CREATE TABLE segments (id TEXT, scope TEXT)")
+        slot = Path(self.temp.name).resolve() / "slot-b"
+        source_uri = (self.chroma / "chroma.sqlite3").as_uri() + "?mode=ro"
+        slot_uri = (slot / "chroma.sqlite3").as_uri() + "?mode=ro"
+        timeouts = {}
+        connect = sqlite3.connect
+
+        def spy(database, *args, **kwargs):
+            timeouts.setdefault(str(database), []).append(kwargs.get("timeout"))
+            return connect(database, *args, **kwargs)
+
+        with patch.object(searcher.sqlite3, "connect", side_effect=spy):
+            with patch.dict(os.environ, {"SB_CHROMA_SNAPSHOT_BUSY_TIMEOUT": "7.5"}):
+                with searcher._vector_snapshot(self.chroma, snapshot_path=str(slot), ttl=0) as path:
+                    self.assertEqual(Path(path), slot)
+            self.assertEqual(timeouts.pop(source_uri), [7.5])
+            os.environ.pop("SB_CHROMA_SNAPSHOT_BUSY_TIMEOUT", None)
+            with searcher._vector_snapshot(self.chroma, snapshot_path=str(slot), ttl=0):
+                pass
+        self.assertEqual(timeouts[source_uri], [5.0])
+        self.assertEqual(set(timeouts[slot_uri]), {0.3})   # 스냅샷 검증 등 다른 연결은 그대로 0.3초
+        self.assertTrue((slot / "snapshot_meta.json").is_file())
+        self.assertFalse(self.snapshot.exists())           # 칸을 주면 기본 스냅샷 경로는 건드리지 않는다
+
     def test_defaults_follow_sb_config_and_env_overrides_win(self) -> None:
         home = Path(os.environ["SB_HOME"])
         cm = Path(os.environ["SB_CLAUDE_MEM_DIR"])

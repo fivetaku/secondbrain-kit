@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -117,7 +118,9 @@ def vectors(col):
     v = sb_recalld.Vectors.__new__(sb_recalld.Vectors)
     v.lock = threading.Lock()
     v.col, v.client, v.stack, v.error = col, None, None, None
+    v.building = threading.Lock()
     v.opened = 10 ** 12   # 갱신 스레드가 뜨지 않게
+    v.next_retry = float('inf')
     return v
 
 
@@ -350,3 +353,186 @@ class IntentModeTests(unittest.TestCase):
         d = self.run_mode('enforce')
         self.assertFalse(d['gate']['pass'])
         self.assertTrue(d['gate']['intent_block'])
+
+
+class FakeCol:
+    def __init__(self, path):
+        self.oid = 2 if path.endswith('chroma-recalld-b') else 1   # 어느 칸에서 열었는지 결과로 드러낸다
+
+    def query(self, **kwargs):
+        return {'metadatas': [[{'sqlite_id': self.oid, 'doc_type': 'observation'}]], 'distances': [[0.1]]}
+
+    def get(self, **kwargs):
+        return {'embeddings': [[0.0, 0.0]]}
+
+
+class FakeClient:
+    def __init__(self, path, settings=None):
+        self.path, self.closed = path, False
+
+    def get_collection(self, name):
+        return FakeCol(self.path)
+
+    def close(self):
+        self.closed = True
+
+
+class VectorRefreshTests(unittest.TestCase):
+    """2026-11-30: 스냅샷(약 14GB·50초)을 30분마다 새로 뜨며 실패하면 벡터가 꺼지던 문제.
+    하루 1회 조용한 시간에 비어 있는 칸에 새로 뜨고, 다 열린 뒤에만 바꿔 끼운다."""
+
+    def setUp(self) -> None:
+        import contextlib
+        import types
+        import sb_search
+        self.sb_search = sb_search
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / 'source-chroma'
+        env = patch.dict(os.environ, {'SB_HOME': str(Path(temp.name) / 'home'), 'SB_CHROMA_PATH': str(self.source)})
+        env.start()
+        self.addCleanup(env.stop)
+        chromadb = types.ModuleType('chromadb')
+        chromadb.PersistentClient = FakeClient
+        config = types.ModuleType('chromadb.config')
+        config.Settings = lambda **kwargs: kwargs
+        embedding = types.ModuleType('sb_embedding')
+        embedding.register = lambda: None
+        modules = patch.dict(sys.modules, {'chromadb': chromadb, 'chromadb.config': config, 'sb_embedding': embedding})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.copies = []
+        self.fail_copy = False
+        self.during = None
+
+        def snapshot(path, snapshot_path=None, ttl=None):
+            self.copies.append((Path(snapshot_path), ttl))
+
+            @contextlib.contextmanager
+            def copy():
+                if self.during:
+                    self.during()
+                if self.fail_copy:
+                    raise sqlite3.OperationalError('database is locked')
+                yield str(snapshot_path)
+            return copy()
+        fake = patch.object(sb_search, '_vector_snapshot', side_effect=snapshot)
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.slot_a, self.slot_b = sb_recalld.Vectors.slots()
+
+    def make(self):
+        with patch.object(sb_recalld.Vectors, 'refresh'):   # 생성자의 첫 적재 스레드는 막고 직접 부른다
+            return sb_recalld.Vectors()
+
+    def complete_slot(self, slot, created):
+        import contextlib
+        slot.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(slot / 'chroma.sqlite3')) as conn:
+            conn.execute('CREATE TABLE segments (id TEXT, scope TEXT)')
+            conn.commit()
+        meta = dict(created_at_epoch=created, source_path=str(self.source), source_generation='g',
+                    source_mtime=0, bytes=1, files=self.sb_search._file_manifest(slot))
+        (slot / 'snapshot_meta.json').write_text(json.dumps(meta), encoding='utf-8')
+
+    def test_failed_refresh_keeps_old_collection_and_vectors_on(self) -> None:
+        v = self.make()
+        v.refresh()
+        old_col, old_client = v.col, v.client
+        self.fail_copy = True
+        v.refresh()
+        self.assertIs(v.col, old_col)
+        self.assertFalse(old_client.closed)
+        self.assertEqual(v.search('q', 3), [(1, 0.9)])
+        self.assertIn('locked', v.error)
+        h = v.health()
+        self.assertTrue(h['vectors'])
+        self.assertIsNotNone(h['vectors_age_s'])
+        self.assertAlmostEqual(h['vectors_next_retry_s'], 120, delta=5)
+
+    def test_successful_refresh_swaps_slot_and_closes_old_client(self) -> None:
+        v = self.make()
+        v.refresh()
+        first = v.client
+        v.refresh()
+        self.assertEqual([slot for slot, _ in self.copies], [self.slot_a, self.slot_b])
+        self.assertEqual({ttl for _, ttl in self.copies}, {0})
+        self.assertTrue(first.closed)
+        self.assertFalse(v.client.closed)
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+        v.refresh()
+        self.assertEqual(self.copies[-1][0], self.slot_a)   # 다음엔 다시 쉬고 있는 칸으로
+
+    def test_search_during_build_uses_old_collection(self) -> None:
+        v = self.make()
+        v.refresh()
+        seen = {}
+
+        def during():
+            seen['locked'] = v.lock.locked()
+            seen['hits'] = v.search('q', 3)
+        self.during = during
+        v.refresh()
+        self.assertFalse(seen['locked'])
+        self.assertEqual(seen['hits'], [(1, 0.9)])
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+
+    def test_backoff_doubles_to_cap_and_resets(self) -> None:
+        v = self.make()
+        self.fail_copy = True
+        seen = []
+        for _ in range(6):
+            v.refresh()
+            seen.append(v.backoff)
+        self.assertEqual(seen, [120, 240, 480, 960, 1800, 1800])
+        self.assertIsNone(v.col)
+        self.assertFalse(v.due(v.next_retry - 1))
+        with patch.object(sb_recalld, '_local_hour', return_value=12):
+            self.assertTrue(v.due(v.next_retry + 1))   # 벡터가 없으면 시간대와 상관없이 다시 시도
+        self.fail_copy = False
+        v.refresh()
+        self.assertIsNotNone(v.col)
+        self.assertEqual((v.backoff, v.next_retry, v.error), (0.0, 0.0, None))
+        self.assertIsNone(v.health()['vectors_next_retry_s'])
+
+    def test_refresh_only_when_old_and_inside_quiet_window(self) -> None:
+        self.assertEqual([h for h in range(24) if sb_recalld._quiet_hour(h, (3, 6))], [3, 4, 5])
+        self.assertEqual([h for h in range(24) if sb_recalld._quiet_hour(h, (23, 2))], [0, 1, 23])
+        v = self.make()
+        v.refresh()
+        now = v.opened + sb_recalld.VEC_REFRESH + 1
+        with patch.object(sb_recalld, '_local_hour', return_value=4):
+            self.assertTrue(v.due(now))
+            self.assertFalse(v.due(v.opened + 60))      # 하루가 안 된 스냅샷은 그대로 쓴다
+        with patch.object(sb_recalld, '_local_hour', return_value=7):
+            self.assertFalse(v.due(now))
+        self.fail_copy = True
+        v.refresh()
+        self.assertIsNotNone(v.col)
+        retry = v.next_retry + sb_recalld.VEC_REFRESH + 1   # 실패 뒤 대기를 넘긴 시점
+        with patch.object(sb_recalld, '_local_hour', return_value=4):
+            self.assertFalse(v.due(v.next_retry - 1))
+            self.assertTrue(v.due(retry))
+        with patch.object(sb_recalld, '_local_hour', return_value=12):
+            self.assertFalse(v.due(retry))
+
+    def test_startup_reuses_fresh_complete_slot_without_copy(self) -> None:
+        now = time.time()
+        self.complete_slot(self.slot_a, now - 7200)
+        self.complete_slot(self.slot_b, now - 60)
+        v = self.make()
+        v.refresh()
+        self.assertEqual(self.copies, [])
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertAlmostEqual(v.opened, now - 60, delta=1)
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+        v.refresh()
+        self.assertEqual(self.copies[0][0], self.slot_a)   # 갱신은 쉬고 있는 칸으로
+
+    def test_startup_copies_when_slots_are_stale(self) -> None:
+        self.complete_slot(self.slot_b, time.time() - sb_recalld.VEC_REFRESH - 60)
+        v = self.make()
+        v.refresh()
+        self.assertEqual([slot for slot, _ in self.copies], [self.slot_a])
+        self.assertEqual(v.slot, self.slot_a)

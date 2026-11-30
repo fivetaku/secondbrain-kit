@@ -185,7 +185,10 @@ HYBRID = os.environ.get('SB_RECALLD_HYBRID', '1') == '1'
 CANDIDATES = 30            # 결합·재순위 후보 수
 FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
-VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '1800'))   # 벡터 스냅샷 갱신 간격(초)
+VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '86400'))   # 벡터 스냅샷 갱신 간격(초)
+_start, _end = os.environ.get('SB_RECALLD_VEC_REFRESH_HOURS', '3-6').split('-')
+VEC_REFRESH_HOURS = (int(_start), int(_end))   # 갱신을 시작해도 되는 시각(시작 포함, 끝 제외)
+VEC_RETRY_FIRST, VEC_RETRY_MAX = 120.0, 1800.0   # 갱신 실패 뒤 대기(두 배씩, 상한)
 RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')
 # C(facts·concepts 포함): 긴 질의 hit@5 +4%p(95% CI 0~+9%p), 비용은 지연 중앙값 +70ms(짧은 질의 +110ms).
 # 회수 한 번(약 1.5초)에 비해 무시할 만한 비용이라 기본으로 둔다(2026-11-23). A는 이전 입력(title·subtitle·narrative).
@@ -193,50 +196,128 @@ TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'C').upper()
 TEXT_MAX_CHARS = 4000
 
 
+def _local_hour(now):
+    return time.localtime(now).tm_hour
+
+
+def _quiet_hour(hour, hours=None):
+    """(3, 6) 이면 3·4·5시. (23, 2) 처럼 자정을 넘겨도 된다."""
+    start, end = hours or VEC_REFRESH_HOURS
+    return start <= hour < end if start <= end else (hour >= start or hour < end)
+
+
 class Vectors:
-    """상주 벡터 검색. 전용 스냅샷(index/chroma-recalld)을 열어 둔 채 질의마다 0.1초대로 묻는다.
-    원본은 claude-mem 워커가 쓰는 중이라 직접 열지 않는다. 갱신 중(수 초)에는 None 을 돌려 키워드만 쓰게 한다.
+    """상주 벡터 검색. 전용 스냅샷 칸(index/chroma-recalld, chroma-recalld-b)을 열어 둔 채 질의마다 0.1초대로 묻는다.
+    원본은 claude-mem 워커가 쓰는 중이라 직접 열지 않는다. 적재 전에는 None 을 돌려 키워드만 쓰게 한다.
     doc_type 은 where 로 걸지 않고 사후에 거른다 — Chroma 1.5.9 로컬은 where 일치 ID 를 전부 꺼내
-    필터를 만들어(chroma #4089) 전체의 88%에 걸리는 이 필터가 질의당 2~12초였다."""
+    필터를 만들어(chroma #4089) 전체의 88%에 걸리는 이 필터가 질의당 2~12초였다.
+
+    갱신(2026-11-30): 스냅샷 한 번이 약 14GB·50초라 30분마다 새로 뜨던 것을 하루 1회 조용한 시간대로 줄였다
+    (7일간 주입된 기록 중 24시간 안 된 것은 5.8%, 키워드 색인은 2분마다 따로 따라간다).
+    새 스냅샷은 쉬고 있는 칸에 self.lock 없이 만들고 다 연 뒤에만 바꿔 끼운다 — 만드는 동안에도 이전 컬렉션으로
+    답하고, 실패하면(원본이 쓰는 중이라 'database is locked' 등) 이전 것을 계속 쓴다."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()       # 질의와 바꿔 끼우기(col·client·stack)
+        self.building = threading.Lock()   # 새 스냅샷 만들기는 한 번에 하나
         self.col = self.client = self.stack = None
-        self.dim = None
-        self.opened = 0.0
+        self.dim = self.slot = None
+        self.opened = 0.0                  # 지금 쓰는 스냅샷이 만들어진 시각
         self.error = None
-        threading.Thread(target=self._open, daemon=True).start()
+        self.backoff = self.next_retry = 0.0
+        threading.Thread(target=self.refresh, daemon=True).start()
 
-    def _open(self):
-        import contextlib
-        with self.lock:
-            self._close()
+    @staticmethod
+    def slots():
+        return [Path(sb_config.sb_path('index', 'chroma-recalld')), Path(sb_config.sb_path('index', 'chroma-recalld-b'))]
+
+    def due(self, now=None):
+        """새 스냅샷을 만들 때인가. 벡터가 없으면 바로(대기 시간만 지키고), 있으면 VEC_REFRESH 가 지나고 조용한 시간일 때만."""
+        now = time.time() if now is None else now
+        if self.building.locked() or now < self.next_retry:
+            return False
+        if self.col is None:
+            return True
+        return now - self.opened > VEC_REFRESH and _quiet_hour(_local_hour(now))
+
+    def maybe_refresh(self):
+        if self.due():
+            threading.Thread(target=self.refresh, daemon=True).start()
+
+    def refresh(self):
+        if not self.building.acquire(blocking=False):
+            return
+        try:
             try:
-                os.environ['SB_CHROMA_SNAPSHOT'] = sb_config.sb_path('index', 'chroma-recalld')
-                os.environ['SB_CHROMA_SNAPSHOT_TTL'] = '0'   # 열 때마다 원본 기준으로 새로 뜬다
-                os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
-                import importlib
-                import chromadb
-                from chromadb.config import Settings
-                import sb_search
-                importlib.import_module('sb_embedding').register()
-                stack = contextlib.ExitStack()
-                source = Path(os.environ.get('SB_CHROMA_PATH') or (sb_config.claude_mem_dir() / 'chroma'))
-                snap = stack.enter_context(sb_search._vector_snapshot(source))
-                client = chromadb.PersistentClient(path=snap, settings=Settings(anonymized_telemetry=False))
-                col = client.get_collection('cm__claude-mem')
-                col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
-                try:
-                    one = col.get(limit=1, include=['embeddings'])['embeddings']
-                    self.dim = len(one[0]) if one is not None and len(one) else None
-                except Exception:  # noqa: BLE001
-                    self.dim = None
-                self.stack, self.client, self.col = stack, client, col
-                self.opened, self.error = time.time(), None
-            except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 키워드만 쓴다
+                new = self._build()
+            except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 이전 컬렉션(없으면 키워드만)으로 간다
                 self.error = str(exc)[:300]
-                self._close()
-                self.opened = time.time()
+                self.backoff = min(VEC_RETRY_MAX, self.backoff * 2) if self.backoff else VEC_RETRY_FIRST
+                self.next_retry = time.time() + self.backoff
+                return
+            with self.lock:   # 진행 중인 질의가 끝난 뒤 바꿔 끼우고 이전 것을 닫는다
+                old = self.client, self.stack
+                self.stack, self.client, self.col, self.dim, self.slot, self.opened = new
+                self.error, self.backoff, self.next_retry = None, 0.0, 0.0
+                self._close(*old)
+        finally:
+            self.building.release()
+
+    def _build(self):
+        """(stack, client, col, dim, slot, created). 기동 때(벡터 없음) 하루가 안 된 완성 칸이 있으면 복사 없이 연다
+        — recalld 전용 사본이라 다른 쓰는 쪽이 없다. 아니면 쉬고 있는 칸에 원본을 새로 뜬다."""
+        import contextlib
+        import importlib
+        import sb_search
+        os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
+        importlib.import_module('sb_embedding').register()
+        source = Path(os.environ.get('SB_CHROMA_PATH') or (sb_config.claude_mem_dir() / 'chroma'))
+        slots = self.slots()
+        created = {}
+        for slot in slots:
+            meta = sb_search._snapshot_metadata(slot, source, check_mtime=False)
+            created[slot] = meta['created_at_epoch'] if meta else None
+        ready = [s for s in slots if created[s] is not None and time.time() - created[s] < VEC_REFRESH]
+        if self.col is None and ready:
+            best = max(ready, key=created.get)
+            try:
+                return self._load(contextlib.ExitStack(), str(best), best, created[best])
+            except Exception as exc:  # noqa: BLE001 — 칸이 깨졌으면 아래에서 새로 뜬다
+                self.error = str(exc)[:300]
+        target = (next(s for s in slots if s != self.slot) if self.slot is not None
+                  else min(slots, key=lambda s: created[s] or 0.0))
+        stack = contextlib.ExitStack()
+        try:
+            snap = stack.enter_context(sb_search._vector_snapshot(source, snapshot_path=str(target), ttl=0))
+            meta = sb_search._snapshot_metadata(target, source, check_mtime=False)
+            return self._load(stack, snap, target, meta['created_at_epoch'] if meta else time.time())
+        except BaseException:
+            stack.close()
+            raise
+
+    def _load(self, stack, path, slot, created):
+        import chromadb
+        from chromadb.config import Settings
+        client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
+        try:
+            col = client.get_collection('cm__claude-mem')
+            col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
+            try:
+                one = col.get(limit=1, include=['embeddings'])['embeddings']
+                dim = len(one[0]) if one is not None and len(one) else None
+            except Exception:  # noqa: BLE001
+                dim = None
+        except BaseException:
+            self._close(client, None)
+            raise
+        return stack, client, col, dim, slot, created
+
+    def health(self, now=None):
+        now = time.time() if now is None else now
+        on = self.col is not None
+        return {'vectors': on, 'vectors_error': self.error,
+                'vectors_age_s': round(now - self.opened, 1) if on else None,
+                'vectors_next_retry_s': round(max(0.0, self.next_retry - now), 1) if self.next_retry else None}
 
     def embed(self, query):
         """질의 임베딩(컬렉션과 같은 함수). 벡터를 아직 못 쓰면 None."""
@@ -254,18 +335,17 @@ class Vectors:
             self.error = str(exc)[:300]
             return None
 
-    def _close(self):
-        for close in (getattr(self.client, 'close', None), getattr(self.stack, 'close', None)):
+    @staticmethod
+    def _close(client, stack):
+        for close in (getattr(client, 'close', None), getattr(stack, 'close', None)):
             try:
                 if close:
                     close()
             except Exception:  # noqa: BLE001
                 pass
-        self.col = self.client = self.stack = None
 
     def search(self, query, n, emb=None):
-        if time.time() - self.opened > VEC_REFRESH and not self.lock.locked():
-            threading.Thread(target=self._open, daemon=True).start()
+        self.maybe_refresh()
         if not self.lock.acquire(blocking=False):
             return None
         try:
@@ -680,9 +760,10 @@ def serve(port, idle_hours):
                 return
             if url.path == '/health':
                 v, rr = getattr(engine, 'vectors', None), getattr(engine, 'reranker', None)
-                return self._send(200, {'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID,
-                                        'vectors': bool(v and v.col is not None), 'vectors_error': v and v.error,
-                                        'reranker': bool(rr and rr.model is not None), 'reranker_error': rr and rr.error})
+                vec = v.health() if v else {'vectors': False, 'vectors_error': None,
+                                            'vectors_age_s': None, 'vectors_next_retry_s': None}
+                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID}, **vec,
+                                            reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error))
             if url.path == '/recall':
                 try:
                     q = (qs.get('q') or [''])[0][:500]
@@ -709,6 +790,8 @@ def serve(port, idle_hours):
             if time.time() - state['last'] > idle_hours * 3600:
                 httpd.shutdown()
                 return
+            if getattr(engine, 'vectors', None):   # 조용한 시간에는 질의가 없으니 질의만 기다리지 않는다
+                engine.vectors.maybe_refresh()
             if time.time() - last_relabel >= 3600:   # 한 시간마다: 업무 폴더에 섞인 도구 작업 기록 자동 분리(설정 있을 때만)
                 last_relabel = time.time()
                 try:
