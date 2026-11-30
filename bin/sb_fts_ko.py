@@ -105,7 +105,15 @@ def _remove(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
         conn.execute('DELETE FROM ko_docs WHERE obs_id = ?', (obs_id,))
 
 
-def _flock(stream: IO[str], operation: int, timeout: float = 10.0) -> None:
+# 잠금 대기 상한은 부르는 쪽 성격으로 나눈다. 회수 경로(ensure_current·append_new: 회수 훅·recalld·검색)는 프롬프트를 붙잡지 않게
+# 10초에 포기한다. 배치 build(매시간 koindex·야간 ko-index·health 복구·pii 정리)는 늦어도 되므로 다른 작성자가 끝날 때까지
+# 기다린다 — PC 가 깨어나면 작업 스케줄러가 놓친 koindex 와 nightly 를 함께 시작하고, 한쪽이 밀린 색인을 만드는 동안
+# 다른 쪽이 10초 만에 'freshness lock timed out'으로 실패했다(Windows 2026-11-28·29 야간 배치 연속 실패, 이슈 #12).
+QUERY_LOCK_TIMEOUT = 10.0
+BUILD_LOCK_TIMEOUT = 600.0   # 야간 ko-index 단계 제한(900초) 안에서 기다렸다 이어서 돈다
+
+
+def _flock(stream: IO[str], operation: int, timeout: float = QUERY_LOCK_TIMEOUT) -> None:
     """Bound lock contention; callers close the file to release it.
 
     operation uses sb_lock constants (LOCK_SH/LOCK_EX). On Windows SH is EX.
@@ -117,7 +125,7 @@ def _flock(stream: IO[str], operation: int, timeout: float = 10.0) -> None:
 
 
 def _synchronize(index_path: Optional[str], db_path: Optional[str], full: bool,
-                 batch: int, check_source: bool) -> Dict[str, Any]:
+                 batch: int, check_source: bool, lock_timeout: float) -> Dict[str, Any]:
     start = time.monotonic()
     if batch <= 0:
         raise ValueError('batch must be positive')
@@ -127,7 +135,7 @@ def _synchronize(index_path: Optional[str], db_path: Optional[str], full: bool,
         raise ValueError('Source and index must be different files')
     target.parent.mkdir(parents=True, exist_ok=True)
     with (target.parent / (target.name + '.lock')).open('a') as lock:
-        _flock(lock, sb_lock.LOCK_EX)
+        _flock(lock, sb_lock.LOCK_EX, lock_timeout)
         # Read the source only after acquiring the lock, including on cache hits.
         with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, \
                 closing(open_index(str(target))) as dst:
@@ -205,7 +213,7 @@ def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) 
     source = _source_path(db_path)
     target = _path(index_path)
     if not target.exists() or not source.exists() or source.samefile(target):
-        return dict(_synchronize(index_path, db_path, False, 500, True), full=True)
+        return dict(_synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT), full=True)
     tokenizer = _tokenizer()
     with (target.parent / (target.name + '.lock')).open('a') as lock:
         _flock(lock, sb_lock.LOCK_EX)
@@ -225,12 +233,12 @@ def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) 
                                          ('last_build', str(int(time.time())))])
                 return {'indexed': len(rows), 'max_id': rows[-1]['id'] if rows else after,
                         'took_ms': round((time.monotonic() - start) * 1000), 'full': False}
-    return dict(_synchronize(index_path, db_path, False, 500, True), full=True)
+    return dict(_synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT), full=True)
 
 
 def build(index_path: str = None, db_path: str = None, full: bool = False, batch: int = 500) -> Dict[str, Any]:
     """Synchronize a read-only source snapshot, serializing with integrated search."""
-    return _synchronize(index_path, db_path, full, batch, False)
+    return _synchronize(index_path, db_path, full, batch, False, BUILD_LOCK_TIMEOUT)
 
 
 def ensure_current(index_path: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
@@ -241,7 +249,7 @@ def ensure_current(index_path: Optional[str] = None, db_path: Optional[str] = No
     can detect all updates/deletes. Only changed rows are retokenized/written.
     Standalone search_ko/status remain pure read-only inspection operations.
     """
-    return _synchronize(index_path, db_path, False, 500, True)
+    return _synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT)
 
 
 def search_ko(query: str, limit: int, projects: Optional[List[str]] = None, index_path: str = None) -> List[Tuple[int, float]]:
