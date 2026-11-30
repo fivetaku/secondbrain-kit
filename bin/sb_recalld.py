@@ -350,18 +350,27 @@ class Engine:
             return
         try:
             if force or time.time() - self.last_sync >= SYNC_EVERY:
+                began, mode, rows = time.time(), 'append', 0
                 try:
                     if force or time.time() - self.last_full >= FULL_SYNC_EVERY:
+                        mode = 'full'
                         self.last_full = time.time()   # 실패해도 다음 전체 검사는 한 주기 뒤(17초짜리를 2분마다 되풀이하지 않게)
                         self.ko.ensure_current()
                         self._load_df()
-                    elif self.ko.append_new().get('full'):   # 색인을 통째로 다시 만들었으면 df도 다시 센다
-                        self._load_df()
-                        self.last_full = time.time()
                     else:
-                        self._add_new_df()
+                        result = self.ko.append_new()
+                        rows = result.get('indexed', 0)
+                        if result.get('full'):   # 색인을 통째로 다시 만들었으면 df도 다시 센다
+                            mode = 'rebuild'
+                            self._load_df()
+                            self.last_full = time.time()
+                        else:
+                            self._add_new_df()
+                    # 느린 회수가 동기화와 겹쳤는지 훅 기록과 대조할 수 있게 동기화마다 시작 시각·걸린 시간을 남긴다
+                    sys.stderr.write(f'sb_recalld: sync mode={mode} rows={rows} start={began:.1f} '
+                                     f'took={time.time() - began:.2f}s\n')
                 except Exception as exc:  # noqa: BLE001 — 회수는 계속 서비스하고 다음 주기에 다시 한다
-                    sys.stderr.write(f'sb_recalld: sync failed: {type(exc).__name__}: {exc}\n')
+                    sys.stderr.write(f'sb_recalld: sync failed: {type(exc).__name__}: {exc} start={began:.1f}\n')
                 self.last_sync = time.time()
         finally:
             self.lock.release()
