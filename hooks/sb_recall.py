@@ -619,7 +619,7 @@ def render_context(fresh, project):
 # 검색 백엔드: worker(claude-mem 의미검색, 문턱 없음) | recalld(상주 형태소 색인 + 문턱)
 BACKEND = os.environ.get("SB_RECALL_BACKEND", "recalld")
 # recalld 응답 대기(초). 2026-10-20 재순위기가 켜진 뒤 질의당 0.4~0.9초가 실측돼 1.5초면 느린 PC에서 버려졌다 → 3초.
-# 훅 전체 제한(15초) 안에서 워커 폴백(3초)까지 들어간다. SB_RECALLD_TIMEOUT 으로 조정.
+# 훅 전체 제한(설치기 HOOK_TIMEOUT 30초) 안에서 워커 폴백(3초)까지 들어간다. SB_RECALLD_TIMEOUT 으로 조정.
 RECALLD_TIMEOUT_DEFAULT = 5.0   # 2026-11-22: 3→5s. 3초에서는 부하가 몰릴 때 회수의 17.5%가 시간 초과로 빈손이었다
 
 
