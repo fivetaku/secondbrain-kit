@@ -79,6 +79,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 기록층 점검 결과 | `~/.secondbrain/logs/health.json` |
 | 저장 저널 | `~/.secondbrain/logs/memory_journal.jsonl` |
 | 스케줄 로그(맥) | `~/.secondbrain/logs/<잡>.launchd.log` |
+| 스케줄 로그(윈도우) | `~/.secondbrain/logs/<잡>.task.log` (`bin/sb_task.py`가 창 없이 돌리며 남김) |
 
 ## 증상별 수리
 
