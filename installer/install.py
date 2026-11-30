@@ -19,6 +19,8 @@
   9  sb 명령 (PATH)
   10 스케줄 (launchd / 작업 스케줄러)
   11 볼트 온보딩: 기본 볼트(vault.json) + 기록이 있으면 분석·구성안(적용은 사용자 승인 뒤 sb vault apply)
+  12 셋업: 셋업 스킬 링크(~/.claude·~/.codex skills/secondbrain-setup) + 첫 실행 질문(터미널일 때만) + sb setup 단계 실행
+     (멈춘 단계는 안내만 — 설치는 실패로 끝나지 않는다. --no-setup 으로 질문·실행 생략)
 설정 파일을 바꾸기 전에 <파일>.sbkit-bak-<시각> 백업을 남긴다.
 """
 import argparse
@@ -59,7 +61,11 @@ LOG = []
 
 # ── 공통 ─────────────────────────────────────────────────────────────
 def say(msg: str) -> None:
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:   # cp949 등으로 리디렉션된 출력 — ✅·— 같은 글자 때문에 설치가 죽지 않게
+        enc = getattr(sys.stdout, 'encoding', None) or 'ascii'
+        print(msg.encode(enc, 'replace').decode(enc, 'replace'), flush=True)
     LOG.append(msg)
 
 
@@ -620,16 +626,20 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
     hooks.setdefault(event, []).append(group)
 
 
+# 세션 시작·회수 훅의 실행 제한(초). 저사양 윈도우에서 파이썬 기동만 2~9초(2026-09-27 8초→15초)이고, 회수 훅 안의 대기는
+# recalld 5초(2026-11-22 3→5초) + 워커 폴백 3초다. 15초는 여유가 없어, claude-mem 워커 콜드부팅이 CPU·디스크를 같이 쓰는 순간에는
+# 넘겨서 결과가 통째로 버려졌다(실패 안내도 못 남단다, 이슈 #12). 훅 안의 대기는 따로 끊기므로 평소 속도는 그대로다.
+HOOK_TIMEOUT = 30
+
+
 def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
     cur = read_json(path)
     hooks = _strip_ours(cur.get('hooks', {}))
     _add(hooks, 'SessionStart', 'startup|resume|clear|compact',
-         py_cmd('hooks/session_context.py', '--harness', 'claude'), 30)
-    # 15초: 저사양 윈도우에서 프로세스 기동만 2~9초 걸려 8초면 결과가 버려졌다(2026-09-27)
-    # 30초: claude-mem 워커 콜드부팅과 겹치면 15초도 넘겨 결과가 버려졌다(2026-11-15)
-    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), 30)
+         py_cmd('hooks/session_context.py', '--harness', 'claude'), HOOK_TIMEOUT)
+    _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), HOOK_TIMEOUT)
     # 도구 실패 시 같은 오류를 다룬 과거 기록 회수(세션 해시로 on/control 무작위 대조, 2026-10-21)
     if claude_version() >= MIN_CLAUDE_FOR_FAILURE_HOOK:
         _add(hooks, 'PostToolUseFailure', None, py_cmd('hooks/sb_error_recall.py'), 8)
@@ -688,8 +698,8 @@ def codex_setup(args, tools) -> None:
     for event, matcher, arg, timeout in CODEX_CAPTURE:
         _codex_add(hooks, event, matcher, 'hooks/codex_hook.py', [arg], timeout)
     _codex_add(hooks, 'SessionStart', 'startup|resume|clear|compact|fork', 'hooks/session_context.py',
-               ['--harness', 'codex'], 15)
-    _codex_add(hooks, 'UserPromptSubmit', None, 'hooks/sb_recall.py', ['codex'], 15)
+               ['--harness', 'codex'], HOOK_TIMEOUT)
+    _codex_add(hooks, 'UserPromptSubmit', None, 'hooks/sb_recall.py', ['codex'], HOOK_TIMEOUT)
     cur['hooks'] = hooks
     write_json(path, cur)
     # 7-3 신뢰 등록(해시) + 플러그인 훅 끄기 — Codex 는 신뢰되지 않은 훅을 실행하지 않는다
@@ -828,7 +838,14 @@ def _launchd(name, argv, when) -> None:
 
 def _schtasks(name, argv, when) -> None:
     task = 'secondbrain-kit\\' + name
-    cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
+    # python.exe 는 콘솔 프로그램이라 작업 스케줄러가 돌릴 때마다 검은 창이 떴다(이슈 #12). 창 없는 pythonw.exe 로
+    # bin/sb_task.py 를 돌리면 작업은 숨은 콘솔에서 돌고 출력은 logs/<잡>.task.log 에 남는다. /TR 은 261자 제한이라 스크립트는 키트 기준 경로로 넘긴다.
+    pyw = VPY.with_name('pythonw.exe')
+    if DRY or pyw.exists():
+        cmd = '"%s" "%s" %s %s' % (pyw, KIT / 'bin' / 'sb_task.py', name, ' '.join(argv))
+    else:
+        WARNINGS.append('venv 에 pythonw.exe 가 없어 %s 작업을 python.exe 로 등록 — 실행마다 콘솔 창이 뜨고 로그가 남지 않음' % name)
+        cmd = '"%s" "%s" %s' % (VPY, KIT / argv[0], ' '.join(argv[1:]))
     if 'interval' in when:
         sched = ['/SC', 'HOURLY', '/MO', str(max(1, when['interval'] // 3600))]
     elif 'weekday' in when:
@@ -885,6 +902,85 @@ def vault_onboarding(args) -> None:
     say('  ▶ 위 구성안을 확인한 뒤 적용: 에이전트에게 "볼트 구성안 적용해 줘" 또는 `sb vault apply --plan <위 저장 경로>` (되돌리기 `sb vault rollback`)')
 
 
+# ── 12 셋업 ─────────────────────────────────────────────────────────
+SKILL_NAME = 'secondbrain-setup'
+
+
+def skill_targets(args=None) -> list:
+    """셋업 스킬을 둘 곳 — 그 에이전트 홈이 있을 때만."""
+    out = []
+    if (HOME / '.claude').is_dir() or which('claude'):
+        out.append(HOME / '.claude' / 'skills' / SKILL_NAME)
+    if not getattr(args, 'no_codex', False) and ((HOME / '.codex').is_dir() or which('codex')):
+        out.append(HOME / '.codex' / 'skills' / SKILL_NAME)
+    return out
+
+
+def link_skills(args=None) -> None:
+    """키트의 skills/secondbrain-setup 을 에이전트 스킬 폴더에 심볼릭 링크(윈도우는 복사). 이미 있으면 그대로 둔다."""
+    src = KIT / 'skills' / SKILL_NAME
+    if not (src / 'SKILL.md').is_file():
+        WARNINGS.append('셋업 스킬 원본이 없습니다: %s' % src)
+        return
+    for dst in skill_targets(args):
+        if dst.is_symlink() or dst.exists():
+            say('  %s 이미 있음 — 그대로 둠' % dst)
+            continue
+        if DRY:
+            say('  [dry-run] link %s → %s' % (dst, src))
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if IS_WIN:
+                shutil.copytree(str(src), str(dst))
+            else:
+                dst.symlink_to(src, target_is_directory=True)
+            say('  셋업 스킬 %s' % dst)
+        except OSError as exc:
+            WARNINGS.append('셋업 스킬 연결 실패(%s): %s' % (dst, exc))
+
+
+def _is_tty() -> bool:
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def setup_stage(args) -> None:
+    """첫 실행 질문(터미널이고 CI·SB_NO_SETUP 이 없을 때만) → sb setup 단계 실행. 멈춘 단계는 안내만 하고
+    설치 결과(rc)는 바꾸지 않는다 — 문턱 미달은 설치 실패가 아니라 다음에 할 일이다."""
+    say('\n[12] 셋업')
+    if DRY:
+        say('  (dry-run) 셋업 스킬 링크 / 첫 실행 질문 / sb setup run')
+        return
+    link_skills(args)
+    if getattr(args, 'no_setup', False):
+        say('  질문·단계 실행 건너뜀(--no-setup) — 나중에 `sb setup`')
+        return
+    os.environ['SB_HOME'] = str(SB_HOME)      # 설치기와 같은 데이터 루트를 본다
+    try:
+        import sb_setup
+        sb_setup.ask_first_run()
+        if getattr(args, 'no_vault', False):   # 11단계를 끈 사용자 — 4단계(볼트 구성) 앞에서 멈춘다
+            res = sb_setup.run(non_interactive=not _is_tty(), stop_before=4)
+        else:
+            res = sb_setup.run(non_interactive=not _is_tty())
+    except BaseException as exc:  # noqa: BLE001 — 셋업이 무엇으로 끝나든 설치는 끝까지 간다
+        if isinstance(exc, KeyboardInterrupt):
+            say('  셋업 중단 — 나중에 `sb setup`으로 이어서')
+            return
+        WARNINGS.append('셋업 실행 실패(%s: %s) — 나중에 `sb setup`으로 다시' % (type(exc).__name__, str(exc)[:160]))
+        return
+    say(textwrap.indent(sb_setup.render(res), '  '))
+    if getattr(args, 'no_vault', False) and not res.get('stopped_at'):
+        say('  ▶ --no-vault 라 4단계(볼트 구성) 앞에서 멈췄습니다 — 볼트를 쓰려면 `sb setup`')
+        return
+    if not res.get('complete'):
+        say('  ▶ 셋업이 %s단계에서 멈췄습니다(%s). 위 안내대로 한 뒤 `sb setup` 또는 에이전트에게 "세컨브레인 셋업 이어서 해 줘"'
+            % (res.get('stopped_at') or res.get('current_stage'), res.get('verdict') or '-'))
+
+
 def uninstall() -> None:
     say('제거: 훅·규칙 블록·스케줄·sb 명령 (데이터 ~/.secondbrain, ~/.claude-mem 은 남긴다)')
     for path in (HOME / '.claude' / 'settings.json', HOME / '.codex' / 'hooks.json'):
@@ -913,6 +1009,9 @@ def uninstall() -> None:
     link = HOME / '.local' / 'bin' / 'sb'
     if link.is_symlink() and Path(os.readlink(link)) == SB_HOME / 'bin' / 'sb' and not DRY:
         link.unlink()
+    for dst in (HOME / '.claude' / 'skills' / SKILL_NAME, HOME / '.codex' / 'skills' / SKILL_NAME):
+        if dst.is_symlink() and Path(os.readlink(dst)) == KIT / 'skills' / SKILL_NAME and not DRY:
+            dst.unlink()   # 우리가 건 링크만 푼다(복사본·사용자 폴더는 남긴다)
     # 설치 때 끈 claude-mem 플러그인의 Codex 훅을 되돌린다
     codex = which('codex')
     if codex and VPY.exists() and not DRY:
@@ -939,6 +1038,7 @@ def main() -> None:
     ap.add_argument('--reinstall-claude-mem', action='store_true')
     ap.add_argument('--no-vault', action='store_true', help='볼트 온보딩(11단계) 생략')
     ap.add_argument('--no-vault-llm', action='store_true', help='볼트 분석에서 LLM 이름 다듬기를 쓰지 않음')
+    ap.add_argument('--no-setup', action='store_true', help='셋업(12단계)의 첫 실행 질문·sb setup 실행 생략(스킬 링크는 함)')
     args = ap.parse_args()
     DRY = args.dry_run
     if args.doctor:
@@ -963,12 +1063,13 @@ def main() -> None:
     schedule(args)
     if not args.no_vault:
         vault_onboarding(args)
+    setup_stage(args)
     if WARNINGS:
         say('\n완료(경고 %d건) — 아래를 처리한 뒤 --doctor 로 확인하세요:' % len(WARNINGS))
         for w in WARNINGS:
             say('  ⚠ ' + w)
     else:
-        say('\n완료. 확인: python installer/install.py --doctor  (새 세션을 열면 재개 브리핑이 뜹니다)')
+        say('\n완료. 확인: python "%s" --doctor  (새 세션을 열면 재개 브리핑이 뜹니다)' % (KIT / 'installer' / 'install.py'))
 
 
 if __name__ == '__main__':

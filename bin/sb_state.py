@@ -13,7 +13,12 @@
                                           confirmed 검증 + 근거 조건 + 파일럿 gate 통과 시 한 트랜잭션으로 head 교체.
   head     --scope S [--fact-key K]      읽기 전용(mode=ro). DB/테이블을 만들지 않는다.
   history  --scope S --fact-key K         읽기 전용.
+  reopen   --candidate ID                 expire 가 닫은 후보를 proposed 로 되돌린다(전이 기록 남김).
   migrate  --db PATH                      추가 테이블 생성. 운영 DB 는 명시 승인 플래그 없이는 거부.
+  expire   [--dry-run]                    마지막 검증이 contradicted 인 proposed 후보를 rejected 로 닫는다
+                                          (절차 오류 'rejected' 검증은 다시 검증하면 되므로 닫지 않는다).
+                                          기본 꺼짐: SB_L2_EXPIRE=1 또는 vault.json layers.l2.reject_on_verify_fail=true
+                                          일 때만 쓴다(SB_L2_EXPIRE=0 이면 vault 설정과 무관하게 끔). --dry-run 은 항상 읽기만.
 
 종료 코드: 0 ok · 2 invalid · 3 stale_version · 4 busy · 5 conflict · 6 verification_failed · 7 schema_missing · 8 unavailable
 """
@@ -103,6 +108,17 @@ BEGIN
     WHERE NOT EXISTS (SELECT 1 FROM state_verification v WHERE v.id = NEW.verification_id
                       AND v.candidate_id = NEW.candidate_id AND v.result = 'confirmed');
 END;
+"""
+_TRANSITION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS state_candidate_transition (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_id INTEGER NOT NULL REFERENCES state_candidate(id),
+    from_status TEXT NOT NULL,
+    to_status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    basis_verification_id INTEGER REFERENCES state_verification(id),
+    transitioned_at TEXT NOT NULL
+);
 """
 EXTRA_TABLES = ('state_candidate', 'state_verification', 'state_acceptance')
 
@@ -329,12 +345,40 @@ def _check_path(target: str) -> Tuple[Path, Optional[Tuple[int, int]]]:
     return path, lines
 
 
-def _read_region(path: Path, lines: Optional[Tuple[int, int]], limit: int = 200_000) -> str:
-    data = path.read_bytes()[:limit].decode('utf-8', errors='replace')
+READ_LIMIT = 200_000
+
+
+def _read_region(path: Path, lines: Optional[Tuple[int, int]], limit: int = READ_LIMIT) -> Tuple[str, str]:
+    """(비교할 글, 상태). 상태 '' = 정상, 'out_of_range' = 시작 줄이 파일 끝 뒤, 'truncated' = limit 바이트에서 잘린 부분이 비교 구간에 걸침.
+    끝 줄만 파일 끝을 넘는 범위(#L2-L50)는 있는 줄까지만 비교한다(기존 동작)."""
+    raw = path.read_bytes()
+    truncated = len(raw) > limit
+    data = raw[:limit].decode('utf-8', errors='replace')
     if lines:
         rows = data.splitlines()
+        if lines[0] > len(rows):
+            return '', ('truncated' if truncated else 'out_of_range')
         data = '\n'.join(rows[lines[0] - 1:lines[1]])
-    return data
+        truncated = truncated and lines[1] >= len(rows)   # 마지막(잘렸을 수 있는) 줄을 안 건드리면 잘림 무관
+    return data, ('truncated' if truncated else '')
+
+
+def _range_unknown_on() -> bool:
+    """근거 없음(줄 범위 밖·잘림)을 unknown 으로 본다. SB_VERIFY_RANGE_UNKNOWN=0 이면 예전처럼 contradicted(2026-11-16 M3 Pro P1-10)."""
+    return os.environ.get('SB_VERIFY_RANGE_UNKNOWN', '1').strip() != '0'
+
+
+def _region_verdict(expected: str, path: Path, lines: Optional[Tuple[int, int]], detail: str) -> Tuple[str, str, str]:
+    text, status = _read_region(path, lines)
+    h = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    if expected in text:
+        return 'confirmed', h, detail
+    if status and _range_unknown_on():
+        if status == 'out_of_range':
+            n = len(path.read_bytes().decode('utf-8', errors='replace').splitlines())
+            return 'unknown', '', 'line span out of range (file has %d lines)' % n
+        return 'unknown', h, 'region truncated at %d bytes' % READ_LIMIT
+    return 'contradicted', h, detail
 
 
 # 업무 폴더 세션에서 말한 도구 결정(예: "임베딩 서버 자동 시작 켜줘")을 도구 scope 에 남길 때만 켠다.
@@ -371,9 +415,7 @@ def check_file_contains(cand: sqlite3.Row, target: str) -> Tuple[str, str, str]:
     path, lines = _check_path(target)
     if not path.is_file():
         return 'unknown', '', 'target file missing'
-    region = _read_region(path, lines)
-    h = hashlib.sha256(region.encode('utf-8')).hexdigest()
-    return ('confirmed' if _expected_text(cand) in region else 'contradicted'), h, 'file region compared'
+    return _region_verdict(_expected_text(cand), path, lines, 'file region compared')
 
 
 def check_json_file_value(cand: sqlite3.Row, target: str) -> Tuple[str, str, str]:
@@ -459,7 +501,7 @@ def check_user_utterance(cand: sqlite3.Row, target: str) -> Tuple[str, str, str]
             return 'rejected', '', 'utterance file outside scope paths'
         if not path.is_file():
             return 'unknown', '', 'record file missing'
-        text = _read_region(path, lines)
+        return _region_verdict(_expected_text(cand), path, lines, 'user utterance compared')
     h = hashlib.sha256(text.encode('utf-8')).hexdigest()
     return ('confirmed' if _expected_text(cand) in text else 'contradicted'), h, 'user utterance compared'
 
@@ -550,10 +592,15 @@ def accept(candidate_id: int, expected_version: int, db_path: Optional[str] = No
             if cand['kind'] == 'inference':
                 raise StateError('verification_failed', 'inference candidates are never accepted into state')
             methods = DECISION_METHODS if cand['kind'] == 'user_decision' else MEASUREMENT_METHODS
+            # 가장 최근 검증(같은 종류에 허용된 방법)이 confirmed 여야 한다. confirmed 만 골라 최신을 찾으면
+            # 뒤에 contradicted 가 나온 후보도 옛 확인으로 채택된다(2026-11-16 M3 Pro 리뷰 P0-1).
             ver = db.execute(
-                'SELECT * FROM state_verification WHERE candidate_id=? AND result=? AND method IN (%s) '
+                'SELECT * FROM state_verification WHERE candidate_id=? AND method IN (%s) '
                 'ORDER BY id DESC LIMIT 1' % ','.join('?' * len(methods)),
-                (candidate_id, 'confirmed', *methods)).fetchone()
+                (candidate_id, *methods)).fetchone()
+            if ver is not None and ver['result'] != 'confirmed':
+                raise StateError('verification_failed', 'latest verification is %r, not confirmed — verify again'
+                                 % ver['result'], required_methods=list(methods))
             if not ver:
                 raise StateError('verification_failed', 'no confirmed verification of an eligible method for candidate',
                                  required_methods=list(methods))
@@ -681,6 +728,127 @@ def query(mode: str, scope_id: str, fact_key: Optional[str] = None, db_path: Opt
 
 
 # ---------------------------------------------------------------------------
+# expire — 마지막 검증이 contradicted/rejected 인 proposed 후보를 rejected 로 전이 (기본 꺼짐)
+# ---------------------------------------------------------------------------
+
+# 'rejected' 검증 결과는 대부분 절차 오류(방법 잘못 고름·scope 밖 발화·value_json 없음)라 다시 검증하면 풀린다 —
+# 종결 대상은 증거와 어긋난 'contradicted' 뿐이다(11-16 검토 P1). 닫힌 후보는 reopen 으로 되살린다.
+EXPIRE_RESULTS = ('contradicted',)
+_EXPIRE_SELECT = (
+    "SELECT c.id, c.scope_id, v.id AS vid, v.result FROM state_candidate c "
+    "JOIN state_verification v ON v.id = (SELECT MAX(v2.id) FROM state_verification v2 WHERE v2.candidate_id = c.id) "
+    "WHERE c.status = 'proposed' AND v.result IN (%s) ORDER BY c.id" % ','.join("'%s'" % r for r in EXPIRE_RESULTS))
+
+
+def expire_enabled() -> Tuple[bool, str]:
+    """SB_L2_EXPIRE 가 정해져 있으면 그 값이 우선(1=켬, 그 밖=끔). 없으면 vault.json layers.l2.reject_on_verify_fail."""
+    raw = os.environ.get('SB_L2_EXPIRE')
+    if raw is not None and raw.strip() != '':
+        return raw.strip() == '1', 'env:SB_L2_EXPIRE'
+    vj = sb_config.home() / 'config' / 'vault.json'
+    try:
+        conf = json.loads(vj.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False, 'default'
+    l2 = ((conf.get('layers') or {}).get('l2') or {}) if isinstance(conf, dict) else {}
+    if isinstance(l2, dict) and l2.get('reject_on_verify_fail') is True:
+        return True, 'vault.json:layers.l2.reject_on_verify_fail'
+    return False, 'default'
+
+
+def reopen(candidate_id: int, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """expire 가 닫은 후보를 proposed 로 되돌린다(증거가 일시적으로 바뀌었던 경우 등). expire 전이 기록이 있는 후보만.
+    다시 verify → accept 하면 채택 경로를 그대로 탄다. 전이 기록을 한 줄 남긴다."""
+    with closing(write_connect(db_path)) as db:
+        require_extra_schema(db)
+        if 'state_candidate_transition' not in tables(db):
+            raise StateError('invalid', 'candidate %s was not closed by expire' % candidate_id)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            cand = db.execute('SELECT id, scope_id, status FROM state_candidate WHERE id=?', (candidate_id,)).fetchone()
+            if not cand:
+                raise StateError('invalid', 'candidate %s not found' % candidate_id)
+            last = db.execute('SELECT to_status, reason FROM state_candidate_transition WHERE candidate_id=? '
+                              'ORDER BY id DESC LIMIT 1', (candidate_id,)).fetchone()
+            if cand['status'] != 'rejected' or not last or last['to_status'] != 'rejected' \
+                    or not str(last['reason'] or '').startswith('expire:'):
+                raise StateError('invalid', 'candidate %s was not closed by expire (status %r)' % (
+                    candidate_id, cand['status']))
+            if not state_scope_allowed(cand['scope_id']):
+                raise StateError('verification_failed', 'pilot gate: scope %r not in SB_STATE_PILOT_SCOPES %s' % (
+                    cand['scope_id'], state_pilot_scopes()))
+            db.execute("UPDATE state_candidate SET status='proposed' WHERE id=? AND status='rejected'", (candidate_id,))
+            db.execute('INSERT INTO state_candidate_transition(candidate_id, from_status, to_status, reason, '
+                       'basis_verification_id, transitioned_at) VALUES (?,?,?,?,?,?)',
+                       (candidate_id, 'rejected', 'proposed', 'reopen', None, utc_now()))
+            db.execute('COMMIT')
+        except sqlite3.OperationalError as exc:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            if _busy(exc):
+                raise StateError('busy', 'database busy: ' + str(exc))
+            raise
+        except Exception:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+    return {'schema_version': SCHEMA_VERSION, 'status': 'ok', 'candidate_id': candidate_id,
+            'from': 'rejected', 'to': 'proposed'}
+
+
+def expire(db_path: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
+    """state 표(head)는 건드리지 않는다. 전이 사유는 state_candidate_transition 에 한 줄씩 남긴다.
+
+    쓰기는 SB_STATE_PILOT_SCOPES 로 허용된 scope 의 후보만 한다(accept 와 같은 gate)."""
+    enabled, source = expire_enabled()
+    with closing(ro_connect(db_path) if dry_run or not enabled else write_connect(db_path)) as db:
+        require_extra_schema(db)
+        rows = db.execute(_EXPIRE_SELECT).fetchall()
+        allowed = [r for r in rows if state_scope_allowed(r['scope_id'])]
+        by_result: Dict[str, int] = {}
+        for r in allowed:
+            by_result[r['result']] = by_result.get(r['result'], 0) + 1
+        out = {'schema_version': SCHEMA_VERSION, 'status': 'ok', 'enabled': enabled, 'enabled_by': source,
+               'dry_run': dry_run, 'matched': len(allowed), 'skipped_scope_gate': len(rows) - len(allowed),
+               'by_last_result': by_result, 'candidate_ids': [r['id'] for r in allowed], 'changed': 0}
+        if not enabled and not dry_run:
+            out['status'] = 'disabled'
+            out['note'] = 'L2 실패 후보 종결은 기본 꺼짐: SB_L2_EXPIRE=1 또는 vault.json layers.l2.reject_on_verify_fail=true'
+            return out
+        if dry_run or not allowed:
+            return out
+        now = utc_now()
+        changed = 0
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(_TRANSITION_SCHEMA.strip().rstrip(';'))  # 기존 DB 이행: IF NOT EXISTS
+            for r in db.execute(_EXPIRE_SELECT).fetchall():  # 잠금 뒤 다시 읽는다
+                if not state_scope_allowed(r['scope_id']):
+                    continue
+                cur = db.execute("UPDATE state_candidate SET status='rejected' WHERE id=? AND status='proposed'",
+                                 (r['id'],))
+                if cur.rowcount != 1:
+                    continue
+                db.execute('INSERT INTO state_candidate_transition(candidate_id, from_status, to_status, reason, '
+                           'basis_verification_id, transitioned_at) VALUES (?,?,?,?,?,?)',
+                           (r['id'], 'proposed', 'rejected', 'expire:last_verification_' + r['result'], r['vid'], now))
+                changed += 1
+            db.execute('COMMIT')
+        except sqlite3.OperationalError as exc:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            if _busy(exc):
+                raise StateError('busy', 'database busy: ' + str(exc))
+            raise
+        except Exception:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        out['changed'] = changed
+        return out
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -701,6 +869,10 @@ def main(argv: List[str]) -> int:
     a.add_argument('--allow-older', action='store_true', help='explicitly allow an older observed_at to replace the head')
     for name in ('head', 'history'):
         q = sub.add_parser(name); q.add_argument('--scope', required=True); q.add_argument('--fact-key')
+    e = sub.add_parser('expire', help='proposed 후보 중 마지막 검증이 contradicted 인 것을 rejected 로 닫는다(기본 꺼짐)')
+    e.add_argument('--dry-run', action='store_true', help='대상만 세고 바꾸지 않는다(읽기 전용)')
+    ro = sub.add_parser('reopen', help='expire 가 닫은 후보를 proposed 로 되돌린다')
+    ro.add_argument('--candidate', type=int, required=True)
     m = sub.add_parser('migrate'); m.add_argument('--db', dest='mdb', required=True)
     m.add_argument('--allow-operational', action='store_true')
     ns = ap.parse_args(argv)
@@ -712,6 +884,10 @@ def main(argv: List[str]) -> int:
             out = verify(ns.candidate, ns.method, ns.target, ns.evidence_ref, ns.db, ns.cross_scope)
         elif ns.cmd == 'accept':
             out = accept(ns.candidate, ns.expected_version, ns.db, ns.memory_kind, ns.allow_older)
+        elif ns.cmd == 'expire':
+            out = expire(ns.db, ns.dry_run)
+        elif ns.cmd == 'reopen':
+            out = reopen(ns.candidate, ns.db)
         elif ns.cmd in ('head', 'history'):
             out = query(ns.cmd, ns.scope, ns.fact_key, ns.db)
         else:

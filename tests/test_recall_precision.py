@@ -120,14 +120,18 @@ class SaveGuardTests(unittest.TestCase):
             self.assertEqual(sb._default_project(path), 'work')
         self.assertEqual(sb._default_project(os.path.join('C:' + os.sep, 'w', 'work')), 'work')
 
-    def test_default_project_uses_workspace_root(self) -> None:
+    def test_default_project_uses_workspace_root_only_when_flag_on(self) -> None:
         import tempfile
         from pathlib import Path
-        with tempfile.TemporaryDirectory() as td:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
             ws = Path(td) / 'demo-ws'
             sub = ws / '60-work'
             sub.mkdir(parents=True)
             (ws / 'CLAUDE.md').write_text('x', encoding='utf-8')
+            os.environ.pop('SB_RECALL_ROOT_PROJECT', None)
+            self.assertEqual(sb._default_project(str(sub)), '60-work')   # 기본은 지금 규칙(폴더 이름)
+            os.environ['SB_RECALL_ROOT_PROJECT'] = '1'
             self.assertEqual(sb._default_project(str(sub)), 'demo-ws')
 
 

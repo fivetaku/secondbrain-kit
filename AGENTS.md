@@ -71,13 +71,15 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | claude-mem 훅 실패 | `~/.claude-mem/logs/runner-errors.log` |
 | 관측 생성 LLM 상태 | `~/.claude-mem/observer-health.json` |
 | 야간 배치 | `~/.secondbrain/logs/nightly.log`, `nightly_status.json` (status: ok/partial/failed/skipped) |
-| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음) |
+| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음. 층별: `l2_keys`·`l1_ids`·`l3_titles`·`corrections`) |
 | 회수 활용·게이트 판정 | `~/.secondbrain/logs/recall.jsonl`, `logs/recall-gate.jsonl` |
+| 회수 단계별 탈락 사유 | `logs/recall.jsonl`의 `trace`(후보별 단계)·`skip`(건너뛴 사유)·`recalld`(서버 무응답 이유). 끄기 `SB_RECALL_TRACE=0` |
 | 오류 시점 회수 | `~/.secondbrain/logs/error_recall.jsonl` (서명 해시·기록 ID만) |
 | 교정 후보 대기열 / 판정 LLM 설정 | `~/.secondbrain/index/correction_candidates.jsonl` / `index/correction_llm.json` |
 | 기록층 점검 결과 | `~/.secondbrain/logs/health.json` |
 | 저장 저널 | `~/.secondbrain/logs/memory_journal.jsonl` |
 | 스케줄 로그(맥) | `~/.secondbrain/logs/<잡>.launchd.log` |
+| 스케줄 로그(윈도우) | `~/.secondbrain/logs/<잡>.task.log` (`bin/sb_task.py`가 창 없이 돌리며 남김) |
 
 ## 증상별 수리
 
@@ -88,7 +90,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 특정 폴더만 안 쌓임 | 로그에 `Project excluded from tracking` | `~/.claude-mem/settings.json`의 `CLAUDE_MEM_EXCLUDED_PROJECTS` |
 | 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, 설치기 재실행(4단계가 bge-m3-ko 준비), `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
 | 벡터 동기화 멈춤(새 기록이 의미 검색에 안 잡힘) | doctor `chroma-mcp 기동` ❌(eval_type_backport ImportError), `sb health`의 chroma-pending·chroma-log | `./install.sh` 재실행(chroma-mcp 고정 도구 설치). 밀린 대기분은 원인을 없앤 뒤 claude-mem 워커가 다시 떠야 채워진다 |
-| 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 3초)을 올린다 |
+| 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 5초)을 올린다. 질의는 프롬프트 앞 `SB_RECALL_QUERY_CHARS`(기본 700자)까지 보낸다 |
 | 교정 감지 알림이 전혀 없음 | `index/correction_llm.json` 또는 `SB_CORRECTION_LLM_URL`·`SB_CORRECTION_MODEL` | 설정이 없으면 원래 꺼져 있다(정상). 켜는 법은 README "교정 감지" |
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |
 | 브리핑이 안 뜸 | `sb search --mode current`, `sb search --mode next` | 확정 사실·미결이 없으면 원래 주입하지 않는다(정상) |

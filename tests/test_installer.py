@@ -392,6 +392,13 @@ class ChromaPinTest(unittest.TestCase):
         self.assertEqual(r['claude-mem 버전'][0], '⚠')
         self.assertNotIn('❌', [lv for lv, _ in r.values()])
 
+    def test_doctor_version_read_checked_says_scope(self):
+        # 15.18.3 은 읽기 경로만 확인한 판 — 검증 범위는 넓히지 않고 ⚠ 문구로 범위를 밝힌다
+        r = self._doctor_version('15.18.3', '1.5.9')
+        self.assertEqual(r['claude-mem 버전'][0], '⚠')
+        self.assertIn('읽기 경로만', r['claude-mem 버전'][1])
+        self.assertEqual(r['chromadb 판 일치'][0], '✅')
+
     def test_doctor_flags_broken_plugin_cache(self):
         tmp = Path(tempfile.mkdtemp())
         (tmp / 'plugins' / 'cache' / 'thedotmack' / 'claude-mem' / '13.34.2').mkdir(parents=True)
@@ -699,6 +706,33 @@ class LaunchdPlistTest(unittest.TestCase):
             doc = xml.dom.minidom.parse(str(plist))  # 잘못된 XML 이면 예외
             strings = [n.firstChild.data for n in doc.getElementsByTagName('string') if n.firstChild]
             self.assertIn(str(home / 'a&b <kit>' / 'bin/nightly.py'), strings)
+
+
+class SchtasksCommandTest(unittest.TestCase):
+    def _tr(self, scripts: Path, kit: Path) -> str:
+        calls = []
+        with mock.patch.object(inst, 'VPY', scripts / 'python.exe'), mock.patch.object(inst, 'KIT', kit), \
+                mock.patch.object(inst, 'DRY', False), \
+                mock.patch.object(inst, 'run', side_effect=lambda argv, **kw: calls.append(argv)):
+            inst._schtasks('koindex', ['bin/sb_fts_ko.py', 'build'], {'interval': 3600})
+        return calls[0][calls[0].index('/TR') + 1]
+
+    def test_runs_through_windowless_launcher(self):
+        # 이슈 #12: python.exe 를 직접 걸면 실행마다 콘솔 창이 떴다 — pythonw.exe 로 sb_task.py 를 거쳐 돈다
+        with tempfile.TemporaryDirectory() as d:
+            scripts, kit = Path(d) / 'Scripts', Path(d) / 'kit'
+            scripts.mkdir()
+            (scripts / 'pythonw.exe').write_text('')
+            tr = self._tr(scripts, kit)
+        self.assertEqual(tr, '"%s" "%s" koindex bin/sb_fts_ko.py build'
+                         % (scripts / 'pythonw.exe', kit / 'bin' / 'sb_task.py'))
+
+    def test_without_pythonw_keeps_console_python_and_warns(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(inst, 'WARNINGS', []):
+            scripts, kit = Path(d) / 'Scripts', Path(d) / 'kit'
+            tr = self._tr(scripts, kit)
+            self.assertTrue(any('pythonw.exe' in w for w in inst.WARNINGS))
+        self.assertEqual(tr, '"%s" "%s" build' % (scripts / 'python.exe', kit / 'bin/sb_fts_ko.py'))
 
 
 class AppServerTimeoutTest(unittest.TestCase):

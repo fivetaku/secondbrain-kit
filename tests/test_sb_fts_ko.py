@@ -100,6 +100,28 @@ class KoreanFTSTests(unittest.TestCase):
         result = ko.build(batch=1)
         self.assertEqual((result['indexed'], result['skipped'], result['max_id']), (1, 1, 2))
 
+    def test_append_new_indexes_only_rows_after_the_highest_id(self) -> None:
+        self.insert()
+        ko.build()
+        with contextlib.closing(sqlite3.connect(self.source)) as db:
+            db.execute("UPDATE observations SET text='자동차', content_hash='hash-9' WHERE id=1")
+            db.commit()
+        self.insert(2, text='색인을 추가했다', content_hash='hash-2')
+        result = ko.append_new()
+        self.assertEqual((result['indexed'], result['max_id'], result['full']), (1, 2, False))
+        self.assertEqual([row[0] for row in ko.search_ko('색인', 10)], [2])
+        self.assertEqual([row[0] for row in ko.search_ko('검색', 10)], [1])   # 수정분은 전체 검사(build)에 맡긴다
+        self.assertEqual(ko.append_new()['indexed'], 0)
+        self.assertEqual(ko.build()['indexed'], 1)
+        self.assertEqual([row[0] for row in ko.search_ko('자동차', 10)], [1])
+
+    def test_append_new_without_an_index_does_a_full_build(self) -> None:
+        self.insert()
+        self.insert(2, text='색인을 추가했다', content_hash='hash-2')
+        result = ko.append_new()
+        self.assertEqual((result['indexed'], result['full']), (2, True))
+        self.assertEqual(ko.status()['documents'], 2)
+
     def test_hash_change_replaces_old_body(self) -> None:
         self.insert(text='바나나')
         ko.build()
@@ -257,6 +279,41 @@ class KoreanFTSTests(unittest.TestCase):
             ko.sb_lock.lock(held, ko.sb_lock.LOCK_EX)
             with self.assertRaisesRegex(TimeoutError, 'timed out'):
                 ko._flock(waiter, ko.sb_lock.LOCK_EX, timeout=0)
+
+    def test_batch_build_waits_for_lock_while_recall_gives_up(self) -> None:
+        # 이슈 #12: 깨어난 PC 에서 koindex 와 nightly 가 함께 돌면 늦게 온 build 가 10초 만에 실패했다.
+        # 회수 경로(ensure_current)는 짧게 포기하고, 배치 build 는 잠금이 풀릴 때까지 기다렸다 이어서 돈다.
+        import threading
+        self.insert()
+        lock_path = Path(self.index + '.lock')
+        outcome = {}
+        entered = threading.Event()
+        real_lock = ko.sb_lock.lock_with_timeout
+
+        def tracking(stream, operation, timeout):
+            if threading.current_thread() is worker:
+                entered.set()   # build 가 잠금 대기에 들어갔다(잠금을 풀기 전에 확인한다)
+            return real_lock(stream, operation, timeout)
+
+        def batch():
+            try:
+                outcome['result'] = ko.build()
+            except Exception as exc:  # noqa: BLE001
+                outcome['error'] = exc
+
+        worker = threading.Thread(target=batch)
+        with patch.object(ko, 'QUERY_LOCK_TIMEOUT', 0.2), patch.object(ko, 'BUILD_LOCK_TIMEOUT', 30.0), \
+                patch.object(ko.sb_lock, 'lock_with_timeout', tracking):
+            with lock_path.open('a') as held:
+                ko.sb_lock.lock(held, ko.sb_lock.LOCK_EX)
+                worker.start()
+                self.assertTrue(entered.wait(30))
+                with self.assertRaisesRegex(TimeoutError, 'timed out'):
+                    ko.ensure_current()
+            worker.join(30)   # held 를 닫아 잠금이 풀렸다
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn('error', outcome)
+        self.assertEqual(outcome['result']['indexed'], 1)
 
 
 if __name__ == '__main__':

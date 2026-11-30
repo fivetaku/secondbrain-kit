@@ -1,8 +1,11 @@
 """2026-10-20 sb_recalld 하이브리드(키워드+벡터 결합 → 한국어 재순위 섞기) 계약.
 모델·Chroma 없이 가짜 객체로 순서·판정·폴백만 본다."""
 
+import json
 import os
+import sqlite3
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -69,6 +72,45 @@ class RerankerTests(unittest.TestCase):
     def test_no_model_or_single_candidate_returns_none(self) -> None:
         self.assertIsNone(reranker(None).order('q', [1, 2], ['a', 'b']))
         self.assertIsNone(reranker(FakeModel([1.0])).order('q', [1], ['a']))
+
+
+class TextsTests(unittest.TestCase):
+    def test_texts_includes_facts_and_bounds_json_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / 'mem.db'
+            con = sqlite3.connect(db_path)
+            con.execute(
+                'CREATE TABLE observations ('
+                'id INTEGER PRIMARY KEY, title TEXT, subtitle TEXT, narrative TEXT, '
+                'facts TEXT, concepts TEXT)'
+            )
+            con.executemany(
+                'INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    (1, 'title one', 'subtitle one', 'narrative one',
+                     json.dumps(['fact alpha', 'fact beta']), json.dumps(['concept alpha'])),
+                    (2, 'title two', None, 'narrative two', None, None),
+                    (3, 'title three', 'subtitle three', None, '[]', '[]'),
+                    (4, 'title four', 'subtitle four', 'narrative four', 'not-json',
+                     json.dumps(['concept delta'])),
+                    (5, 'title five', 'subtitle five', 'narrative five',
+                     json.dumps(['z' * 5000]), json.dumps(['concept five'])),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            with patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': str(db_path)}):
+                with patch.object(sb_recalld, 'TEXT_VARIANT', 'C'):
+                    texts = sb_recalld.Engine._texts([1, 2, 3, 4, 5])
+                default_texts = sb_recalld.Engine._texts([1])
+
+        self.assertIn('fact alpha', texts[1])
+        self.assertIn('concept alpha', texts[1])
+        self.assertEqual(set(texts), {1, 2, 3, 4, 5})
+        self.assertLessEqual(max(map(len, texts.values())), 4000)
+        self.assertEqual(sb_recalld.TEXT_VARIANT, 'C')
+        self.assertIn('fact alpha', default_texts[1])
 
 
 def vectors(col):
@@ -175,6 +217,92 @@ class EngineHybridTests(unittest.TestCase):
         self.assertEqual([it['id'] for it in d['items']], [11])
         self.assertEqual(d['gate']['matched'], 1)    # '거래처 메모'에는 '거래처'만 있다
         self.assertFalse(d['gate']['pass'])
+
+
+class IncrementalSyncTests(unittest.TestCase):
+    """요청 경로의 동기화는 새 기록만 색인·df에 더한다(전체 검사는 기동 때와 FULL_SYNC_EVERY마다)."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = str(Path(temp.name) / 'source.sqlite')
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT, title TEXT, subtitle TEXT, '
+                       'narrative TEXT, text TEXT, facts TEXT, concepts TEXT, created_at_epoch INTEGER, content_hash TEXT)')
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': self.source, 'SB_HOME': str(Path(temp.name) / 'home'),
+                                      'SB_KO_INDEX': str(Path(temp.name) / 'index.sqlite')})
+        env.start()
+        self.addCleanup(env.stop)
+        hybrid = patch.object(sb_recalld, 'HYBRID', False)
+        hybrid.start()
+        self.addCleanup(hybrid.stop)
+
+    def insert(self, *rows) -> None:
+        with sqlite3.connect(self.source) as db:
+            db.executemany('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                           [(i, 'demo', '', '', '', text, '[]', '[]', 0, f'h{i}') for i, text in rows])
+
+    def full_df(self, e):
+        from collections import Counter
+        df = Counter()
+        with e.ko.open_index(create=False) as conn:
+            for (body,) in conn.execute('SELECT body FROM ko_fts'):
+                df.update(set((body or '').lower().split()))
+        return df
+
+    def test_regular_sync_appends_new_rows_without_a_full_scan(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'), (2, '배포 스크립트를 고쳤다'))
+        e = sb_recalld.Engine()
+        self.insert((3, '색인 동기화를 줄였다'), (4, '회수 지연을 재었다'))
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'ensure_current', side_effect=AssertionError('full scan on the request path')):
+            e._sync_now()
+        self.assertEqual(dict(e.df), dict(self.full_df(e)))
+        self.assertEqual(e.n_docs, 4)
+        self.assertEqual(e.df_max_id, 4)
+
+    def test_full_fallback_inside_append_new_recounts_df(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'append_new', return_value={'indexed': 1, 'full': True}), \
+                patch.object(e, '_load_df') as recount, patch.object(e, '_add_new_df') as add:
+            e._sync_now()
+        recount.assert_called_once()
+        add.assert_not_called()
+
+    def test_sync_failure_is_logged_not_silent(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        import io
+        err = io.StringIO()
+        with patch.object(e.ko, 'append_new', side_effect=RuntimeError('locked')), patch.object(sys, 'stderr', err):
+            e._sync_now()
+        self.assertIn('sync failed', err.getvalue())
+        self.assertIn('locked', err.getvalue())
+
+    def test_failed_full_pass_waits_for_the_next_interval(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        import io
+        with patch.object(e.ko, 'ensure_current', side_effect=RuntimeError('busy')) as full, \
+                patch.object(e.ko, 'append_new', return_value={'indexed': 0, 'full': False}) as append, \
+                patch.object(sys, 'stderr', io.StringIO()):
+            e._sync_now()
+            e.last_sync = 0.0
+            e._sync_now()
+        full.assert_called_once()      # 실패해도 17초짜리 전체 검사를 매 주기 다시 하지 않는다
+        append.assert_called_once()
+
+    def test_full_pass_runs_once_the_full_sync_interval_passes(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        with patch.object(e.ko, 'ensure_current', wraps=e.ko.ensure_current) as full:
+            e._sync_now()
+        full.assert_called_once()
 
 
 if __name__ == '__main__':
