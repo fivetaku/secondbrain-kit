@@ -555,9 +555,16 @@ class Engine:
         return conn.execute(sql, [*params, limit]).fetchall()
 
     def recall(self, query, project, limit):
+        began, laps = time.time(), [time.perf_counter()]
+
+        def lap():   # 직전 지점부터 걸린 ms
+            laps.append(time.perf_counter())
+            return (laps[-1] - laps[-2]) * 1000
         self.sync()
         toks = self.nouns(query)
+        spent = {'tok': lap()}
         if not toks:
+            self._log_timing(query, toks, spent, {}, began, laps, 'none')
             return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False, 'judge_id': None,
                                           'vectors': self._vectors_state(False), 'rerank': False}, 'tokens': []}
         match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks)
@@ -566,13 +573,16 @@ class Engine:
             rows = self._search(conn, match, self.project_tags(project), width) if project else []
             seen = {r[0] for r in rows}
             rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
+        spent['fts'] = lap()
         lexical = rows
         clf = getattr(self, 'intent', None)
         # 판정기가 켜졌을 때만 질의 임베딩을 미리 만든다 — 벡터 검색도 같은 임베딩을 쓴다(꺼져 있으면 지금처럼 검색이 만든다)
         embed = getattr(self.vectors, 'embed', None) if (clf and getattr(self, 'vectors', None)) else None
         emb = embed(query) if embed else None
-        used = {}   # 계측: 이번 응답에 재순위기가 쓰였는가(_hybrid 가 채운다)
+        spent['embed'] = lap()
+        used = {}   # 계측: 이번 응답에 재순위기가 쓰였는가·단계별 ms(_hybrid 가 채운다)
         ranked = self._hybrid(query, lexical, used, emb) if HYBRID else None
+        lap()
         if ranked:   # 보여줄 순서만 하이브리드 순서로 바꾸고, 판정은 아래에서 키워드 순서로 한다
             by_id = {r[0]: r for r in lexical}
             rows = [by_id.get(i, (i, 0.0, '', '')) for i in ranked]
@@ -646,10 +656,23 @@ class Engine:
         g = {'matched': matched, 'coverage': round(cov, 2), 'pass': gate,
              'judge_id': judge[0] if judge else None,
              'vectors': self._vectors_state(bool(ranked)),
-             'rerank': bool(ranked) and bool(used.get('rerank'))}
+             'rerank': bool(ranked) and bool(used.get('rerank_used'))}
         if intent is not None:
             g['intent'], g['intent_block'] = intent, would_block
+        spent['post'] = lap()
+        self._log_timing(query, toks, spent, used, began, laps, g['vectors'])
         return {'items': items, 'gate': g, 'tokens': toks}
+
+    @staticmethod
+    def _log_timing(query, toks, spent, used, began, laps, vectors):
+        """회수 한 번의 단계별 시간을 recalld 로그에 한 줄(질의 원문 없이 길이·토큰 수만). vec 에는 판정기가 꺼져 있을 때
+        질의 임베딩이 들어 있다. 느린 회수가 어느 단계에서 시간을 쓰는지 보려고 남긴다(2026-12-01)."""
+        ms = lambda key, source=spent: int(round(source.get(key, 0.0)))   # noqa: E731
+        sys.stderr.write(
+            f'sb_recalld: recall chars={len(query)} toks={len(toks)} tok={ms("tok")} fts={ms("fts")} '
+            f'embed={ms("embed")} vec={ms("vec", used)} texts={ms("texts", used)} rerank={ms("rerank", used)} '
+            f'post={ms("post")} total={int(round((laps[-1] - laps[0]) * 1000))} vectors={vectors} '
+            f'reranked={int(bool(used.get("rerank_used")))} start={began:.1f}\n')
 
     def _vectors_state(self, used):
         """계측용 벡터 사용 표시 — none: 하이브리드가 꺼져 벡터가 아예 없음, on: 이번 응답 순서에 벡터 결합을 씀,
@@ -661,18 +684,24 @@ class Engine:
     def _hybrid(self, query, lexical, used=None, emb=None):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
         used(dict)를 주면 재순위기가 순서를 돌려줬는지(rerank — 실패·미적재면 False, 순서가 실제로 달라졌는지는 아님)를 적어 준다 — 계측용, 결과는 같다."""
+        used = {} if used is None else used
+        mark = time.perf_counter()
         vec = self.vectors.search(query, CANDIDATES, emb) if self.vectors else None
+        used['vec'] = (time.perf_counter() - mark) * 1000
         if not vec:
             return None
         order = fuse([(r[0], -r[1]) for r in lexical[:CANDIDATES]], vec)[:CANDIDATES]
+        mark = time.perf_counter()
         texts = self._texts(order)
+        used['texts'] = (time.perf_counter() - mark) * 1000
         ids = [i for i in order if i in texts]
+        mark = time.perf_counter()
         try:
             reordered = self.reranker.order(query, ids, [texts[i] for i in ids]) if self.reranker else None
         except Exception:  # noqa: BLE001
             reordered = None
-        if used is not None:
-            used['rerank'] = bool(reordered)
+        used['rerank'] = (time.perf_counter() - mark) * 1000
+        used['rerank_used'] = bool(reordered)
         return reordered or ids
 
     @staticmethod

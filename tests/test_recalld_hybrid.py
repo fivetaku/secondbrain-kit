@@ -190,6 +190,17 @@ class EngineHybridTests(unittest.TestCase):
             for p in reversed(patches):
                 p.stop()
 
+    def test_each_recall_logs_stage_timings_without_query_text(self) -> None:
+        import io
+        e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11], texts={10: 'a', 11: 'b', 20: 'c'})
+        err = io.StringIO()
+        with patch.object(sys, 'stderr', err):
+            self.run_recall(e, patches)
+        line = err.getvalue()
+        self.assertRegex(line, r'sb_recalld: recall chars=16 toks=3 tok=\d+ fts=\d+ embed=\d+ vec=\d+ texts=\d+ '
+                               r'rerank=\d+ post=\d+ total=\d+ vectors=on reranked=1 start=\d+\.\d')
+        self.assertNotIn('거래처', line)
+
     def test_shows_hybrid_order_but_gates_on_keyword_top(self) -> None:
         # 벡터만 찾은 20번이 재순위 1위로 보이지만, 주입 판정은 키워드 1위(10번 본문)로 한다.
         e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11],
