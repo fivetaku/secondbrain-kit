@@ -162,12 +162,12 @@ class GateAndIndexTests(Fixture):
         self.assertEqual(mt.status(self.idx)['meetings'], 0)
 
     def test_changed_source_is_dropped_until_reindexed(self):
-        p = self.meetnote('pub.json', 'pub', '공개 회의', 'public', text='변경감지단어 ' + _filler(100, 1))
+        p = self.meetnote('pub.json', 'pub', '공개 회의', 'public', text='정산 ' + _filler(100, 1))
         mt.index([self.src], self.idx, no_vector=True)
         data = json.loads(p.read_text(encoding='utf-8'))
-        data['transcription_text'] = '변경감지단어 바뀐 본문'
+        data['transcription_text'] = '정산 바뀐 본문'
         _write_json(p, data)
-        out = mt.search('변경감지단어', 3, self.idx, no_vector=True)
+        out = mt.search('정산', 3, self.idx, no_vector=True)
         self.assertEqual((out['hits'], out['dropped_meetings']), ([], 1))
 
     def test_other_source_meetings_survive(self):
@@ -251,15 +251,15 @@ class CardTests(Fixture):
         self.assertFalse(mt.card_matches('회 의', '회', '2026-10-01'))
 
     def test_search_attaches_cards_only_when_named(self):
-        self.meetnote('pub.json', 'pub', '주간 기획 회의', 'public', text='예산단어 ' + _filler(100, 1),
+        self.meetnote('pub.json', 'pub', '주간 기획 회의', 'public', text='예산 ' + _filler(100, 1),
                       summary='카드 요약')
         mt.index([self.src], self.idx, no_vector=True)
-        plain = mt.search('예산단어', 3, self.idx, no_vector=True)
+        plain = mt.search('예산', 3, self.idx, no_vector=True)
         self.assertEqual(plain['cards'], [])
-        named = mt.search('주간 기획 회의 예산단어', 3, self.idx, no_vector=True)
+        named = mt.search('주간 기획 회의 예산', 3, self.idx, no_vector=True)
         self.assertEqual([c['meeting_id'] for c in named['cards']], ['pub'])
         self.assertEqual(named['cards'][0]['summary'], '카드 요약')
-        dated = mt.search('10월 1일 예산단어', 3, self.idx, no_vector=True)
+        dated = mt.search('10월 1일 예산', 3, self.idx, no_vector=True)
         self.assertEqual(len(dated['cards']), 1)
 
 
@@ -437,12 +437,12 @@ class ReviewRegressionTests(Fixture):
         self.assertEqual(mt.from_corpus_dir(d)['sensitivity'], 'public')
 
     def test_index_file_holds_no_plain_tokens_summary_or_pii(self):
-        text = ('평문토큰감지어 회의 연락처 010-1234-5678 메일 kim.ab@example.com 계좌 110-234-567890 '
+        text = ('계약 회의 연락처 010-1234-5678 메일 kim.ab@example.com 계좌 110-234-567890 '
                 + _filler(200, 1))
         self.meetnote('pub.json', 'pub', '공개 회의', 'public', text=text, summary='요약감지어 문장')
         mt.index([self.src], self.idx, no_vector=True)
         raw = (self.idx / mt.FTS_NAME).read_bytes()
-        for needle in ('평문토큰감지어', '요약감지어', '010-1234-5678', '01012345678', '110-234-567890',
+        for needle in ('계약', '요약감지어', '010-1234-5678', '01012345678', '110-234-567890',
                        'example.com', 'kim.ab'):
             self.assertNotIn(needle.encode('utf-8'), raw, needle)
         with sqlite3.connect(str(self.idx / mt.FTS_NAME)) as conn:
@@ -451,7 +451,7 @@ class ReviewRegressionTests(Fixture):
         self.assertNotIn('summary', cols)
         self.assertTrue(body and all(t.startswith('h') and len(t) == 17 for t in body.split()))
         # 해시해도 형태소 질의는 그대로 맞고, 카드 요약은 소스에서 읽는다
-        hit = mt.search('평문토큰감지어', 1, self.idx, no_vector=True)['hits']
+        hit = mt.search('계약', 1, self.idx, no_vector=True)['hits']
         self.assertEqual([h['meeting_id'] for h in hit], ['pub'])
         cards = mt.search('공개 회의', 1, self.idx, no_vector=True)['cards']
         self.assertEqual(cards[0]['summary'], '요약감지어 문장')
@@ -522,18 +522,18 @@ class ReviewRegressionTests(Fixture):
     @unittest.skipUnless(HAS_NUMPY, 'numpy 없음')
     def test_default_fusion_is_vector_first_and_bad_fusion_fails(self):
         self.meetnote('pub.json', 'pub', '공개 회의', 'public',
-                      text='예산단어 ' + _filler(496, 1) + '정답벡터' + _filler(496, 2))
+                      text='예산 ' + _filler(498, 1) + '정답벡터' + _filler(496, 2))
 
         def embed(texts):
-            return [[1.0, 0.0] if ('정답벡터' in t or '예산단어' in t and len(t) < 50) else [0.0, 1.0]
+            return [[1.0, 0.0] if ('정답벡터' in t or '예산' in t and len(t) < 50) else [0.0, 1.0]
                     for t in texts]
         with patch.object(mt, 'MIN_FREE_BYTES', 0):
             mt.index([self.src], self.idx, embed=embed)
-        out = mt.search('예산단어', 1, self.idx, embed=embed)
+        out = mt.search('예산', 1, self.idx, embed=embed)
         self.assertEqual((out['query_mode'], out['hits'][0]['seq']), ('vector', 1))
-        self.assertEqual(mt.search('예산단어', 1, self.idx, no_vector=True)['hits'][0]['seq'], 0)
+        self.assertEqual(mt.search('예산', 1, self.idx, no_vector=True)['hits'][0]['seq'], 0)
         with self.assertRaises(ValueError):
-            mt.search('예산단어', 1, self.idx, fusion='nope')
+            mt.search('예산', 1, self.idx, fusion='nope')
 
 
 if __name__ == '__main__':
