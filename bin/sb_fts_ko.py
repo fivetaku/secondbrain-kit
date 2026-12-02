@@ -105,7 +105,15 @@ def _remove(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
         conn.execute('DELETE FROM ko_docs WHERE obs_id = ?', (obs_id,))
 
 
-def _flock(stream: IO[str], operation: int, timeout: float = 10.0) -> None:
+# 잠금 대기 상한은 부르는 쪽 성격으로 나눈다. 회수 경로(ensure_current·append_new: 회수 훅·recalld·검색)는 프롬프트를 붙잡지 않게
+# 10초에 포기한다. 배치 build(매시간 koindex·야간 ko-index·health 복구·pii 정리)는 늦어도 되므로 다른 작성자가 끝날 때까지
+# 기다린다 — PC 가 깨어나면 작업 스케줄러가 놓친 koindex 와 nightly 를 함께 시작하고, 한쪽이 밀린 색인을 만드는 동안
+# 다른 쪽이 10초 만에 'freshness lock timed out'으로 실패했다(Windows 2026-11-28·29 야간 배치 연속 실패, 이슈 #12).
+QUERY_LOCK_TIMEOUT = 10.0
+BUILD_LOCK_TIMEOUT = 600.0   # 야간 ko-index 단계 제한(900초) 안에서 기다렸다 이어서 돈다
+
+
+def _flock(stream: IO[str], operation: int, timeout: float = QUERY_LOCK_TIMEOUT) -> None:
     """Bound lock contention; callers close the file to release it.
 
     operation uses sb_lock constants (LOCK_SH/LOCK_EX). On Windows SH is EX.
@@ -117,7 +125,7 @@ def _flock(stream: IO[str], operation: int, timeout: float = 10.0) -> None:
 
 
 def _synchronize(index_path: Optional[str], db_path: Optional[str], full: bool,
-                 batch: int, check_source: bool) -> Dict[str, Any]:
+                 batch: int, check_source: bool, lock_timeout: float) -> Dict[str, Any]:
     start = time.monotonic()
     if batch <= 0:
         raise ValueError('batch must be positive')
@@ -127,7 +135,7 @@ def _synchronize(index_path: Optional[str], db_path: Optional[str], full: bool,
         raise ValueError('Source and index must be different files')
     target.parent.mkdir(parents=True, exist_ok=True)
     with (target.parent / (target.name + '.lock')).open('a') as lock:
-        _flock(lock, sb_lock.LOCK_EX)
+        _flock(lock, sb_lock.LOCK_EX, lock_timeout)
         # Read the source only after acquiring the lock, including on cache hits.
         with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, \
                 closing(open_index(str(target))) as dst:
@@ -153,23 +161,16 @@ def _build_snapshot(src: sqlite3.Connection, dst: sqlite3.Connection, source: Pa
             dst.execute('DELETE FROM ko_docs')
             dst.execute('DELETE FROM ko_meta')
             previous = {}
-        cursor = src.execute('SELECT id, project, title, subtitle, narrative, text, facts, concepts FROM observations ORDER BY id')
+        cursor = src.execute(f'SELECT {_COLUMNS} FROM observations ORDER BY id')
         while rows := cursor.fetchmany(batch):
             for row in rows:
                 obs_id = row['id']
                 max_id = max(max_id, obs_id)
-                # Source hashes can be null or omit project/subtitle/facts. Hash
-                # actual indexed fields instead; unchanged rows need no Kiwi work.
-                digest = hashlib.sha256(json.dumps(tuple(row), ensure_ascii=False).encode()).hexdigest()
+                digest = _digest(row)
                 if previous.pop(obs_id, None) == (digest, tokenizer):
                     skipped += 1
                     continue
-                body = _body(row)
-                _remove(dst, [obs_id])
-                dst.execute('INSERT INTO ko_docs VALUES (?, ?, ?, ?, ?)',
-                            (obs_id, row['project'], digest, tokenizer, int(time.time())))
-                dst.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?, ?, ?, ?)',
-                            (obs_id, obs_id, row['project'], body))
+                _write(dst, row, digest, tokenizer)
                 indexed += 1
         removed = len(previous)
         _remove(dst, previous)
@@ -181,9 +182,63 @@ def _build_snapshot(src: sqlite3.Connection, dst: sqlite3.Connection, source: Pa
             'max_id': max_id, 'took_ms': round((time.monotonic() - start) * 1000)}
 
 
+_COLUMNS = 'id, project, title, subtitle, narrative, text, facts, concepts'
+
+
+def _digest(row: sqlite3.Row) -> str:
+    # Source hashes can be null or omit project/subtitle/facts. Hash
+    # actual indexed fields instead; unchanged rows need no Kiwi work.
+    return hashlib.sha256(json.dumps(tuple(row), ensure_ascii=False).encode()).hexdigest()
+
+
+def _write(dst: sqlite3.Connection, row: sqlite3.Row, digest: str, tokenizer: str) -> None:
+    obs_id = row['id']
+    body = _body(row)
+    _remove(dst, [obs_id])
+    dst.execute('INSERT INTO ko_docs VALUES (?, ?, ?, ?, ?)',
+                (obs_id, row['project'], digest, tokenizer, int(time.time())))
+    dst.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?, ?, ?, ?)',
+                (obs_id, obs_id, row['project'], body))
+
+
+def append_new(index_path: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Index only source rows above the index's highest id; seconds cheaper than ensure_current.
+
+    Updates and deletes stay with the full pass (ensure_current/build: the hourly job and
+    sb_recalld's periodic full sync). A missing index, another tokenizer or another source
+    falls back to the full pass; the result then carries full=True so callers rebuild
+    anything derived from the whole index.
+    """
+    start = time.monotonic()
+    source = _source_path(db_path)
+    target = _path(index_path)
+    if not target.exists() or not source.exists() or source.samefile(target):
+        return dict(_synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT), full=True)
+    tokenizer = _tokenizer()
+    with (target.parent / (target.name + '.lock')).open('a') as lock:
+        _flock(lock, sb_lock.LOCK_EX)
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src, \
+                closing(open_index(str(target))) as dst:
+            meta = dict(dst.execute('SELECT key, value FROM ko_meta'))
+            if meta.get('tokenizer') == tokenizer and meta.get('source_path') == str(source):
+                after = dst.execute('SELECT coalesce(max(obs_id), 0) FROM ko_docs').fetchone()[0]
+                src.row_factory = sqlite3.Row
+                rows = src.execute(f'SELECT {_COLUMNS} FROM observations WHERE id > ? ORDER BY id', (after,)).fetchall()
+                with dst:
+                    for row in rows:
+                        _write(dst, row, _digest(row), tokenizer)
+                    if rows:
+                        dst.executemany('INSERT OR REPLACE INTO ko_meta VALUES (?, ?)',
+                                        [('max_id', str(max(int(meta.get('max_id', 0)), rows[-1]['id']))),
+                                         ('last_build', str(int(time.time())))])
+                return {'indexed': len(rows), 'max_id': rows[-1]['id'] if rows else after,
+                        'took_ms': round((time.monotonic() - start) * 1000), 'full': False}
+    return dict(_synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT), full=True)
+
+
 def build(index_path: str = None, db_path: str = None, full: bool = False, batch: int = 500) -> Dict[str, Any]:
     """Synchronize a read-only source snapshot, serializing with integrated search."""
-    return _synchronize(index_path, db_path, full, batch, False)
+    return _synchronize(index_path, db_path, full, batch, False, BUILD_LOCK_TIMEOUT)
 
 
 def ensure_current(index_path: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
@@ -194,7 +249,7 @@ def ensure_current(index_path: Optional[str] = None, db_path: Optional[str] = No
     can detect all updates/deletes. Only changed rows are retokenized/written.
     Standalone search_ko/status remain pure read-only inspection operations.
     """
-    return _synchronize(index_path, db_path, False, 500, True)
+    return _synchronize(index_path, db_path, False, 500, True, QUERY_LOCK_TIMEOUT)
 
 
 def search_ko(query: str, limit: int, projects: Optional[List[str]] = None, index_path: str = None) -> List[Tuple[int, float]]:

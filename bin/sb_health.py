@@ -9,7 +9,7 @@
 
 점검 항목
   worker      claude-mem 워커 응답 (/api/health)
-  ollama      벡터 임베딩(bge-m3) 서버 응답 — 꺼지면 벡터 저장·검색이 멈춘다
+  ollama      벡터 임베딩(bge-m3-ko) 서버 응답 — 꺼지면 벡터 저장·검색이 멈춘다
   nightly     야간 배치 결과·신선도 (nightly_status.json)
   automemory  메모리 파일 중 기록층에 아직 안 들어간 것
   vector      벡터 색인에 빠진 관측 수 (SQLite 대비)
@@ -89,19 +89,23 @@ def worker_up() -> bool:
 
 
 def plugin_root() -> Optional[Path]:
-    """설치된 claude-mem 플러그인 중 가장 높은 버전(고아 표시 제외)."""
-    base = Path(os.environ.get('CLAUDE_CONFIG_DIR') or '~/.claude').expanduser() / 'plugins' / 'cache' / 'thedotmack' / 'claude-mem'
-    best = None
-    for d in base.glob('*') if base.is_dir() else []:
-        if (d / '.orphaned_at').exists() or not (d / 'scripts' / 'worker-service.cjs').is_file():
-            continue
-        try:
-            key = tuple(int(x) for x in d.name.split('-')[0].split('.'))
-        except ValueError:
-            continue
-        if best is None or key > best[0]:
-            best = (key, d)
-    return best[1] if best else None
+    """설치된 claude-mem 플러그인 중 가장 높은 버전(고아 표시 제외). 기준은 sb_claude_mem 한 곳."""
+    import sb_claude_mem
+    return sb_claude_mem.plugin_root()
+
+
+def check_claude_mem_version() -> Dict[str, Any]:
+    """설치된 claude-mem 이 키트 검증 범위 밖이면 경고만 한다(고치기 없음). 세션 시작마다 도는 점검이라
+    worker-service.cjs(수 MB)는 읽지 않는다 — 워커 인자 확인은 doctor 몫."""
+    import sb_claude_mem
+    v = sb_claude_mem.installed_version()
+    if not v or sb_claude_mem.in_tested(v):
+        return {'ok': True, 'version': v}
+    lo, hi = sb_claude_mem.TESTED
+    scope = '(DB 읽기 경로만 확인됨) ' if sb_claude_mem.read_checked(v) else ''
+    return {'ok': False, 'version': v, 'fix': None,
+            'msg': 'claude-mem {}는 키트 검증 범위({}~{}) 밖 {}— `python "{}" --doctor`로 chroma-mcp 기동 확인'.format(
+                v, lo, hi, scope, BIN.parent / 'installer' / 'install.py')}
 
 
 def ensure_worker(wait: float = 30.0) -> bool:
@@ -149,6 +153,8 @@ def worker_pid() -> Optional[int]:
 # 13.34.2 모두 ① 'restart' 명령(case"restart")이 있고 ② 워커 기동 직후 backfillAllProjects(getSessionStore()) 를
 # 부르며 ③ /api/health 가 pid:process.pid 를 돌려준다. 두 버전 모두 restart 명령이 포트가 안 풀리면
 # 'nothing spawned' 로 끝날 수 있다 — 그래서 성공은 pid 가 바뀌었는지로만 판정한다.
+# 15.18.3(2026-11-16 npm 패키지 정적 대조)도 ①②③ 이 같다. restart 는 먼저 워커 스스로 후계 워커를 띄우는 인계를 기다리고,
+# 안 되면 CLI 로 띄운다. CLAUDE_MEM_WORKER_URL 이 설정돼 있으면 exit 1 로 거부하므로 아래 ensure_worker 로 넘어간다.
 def restart_worker(wait: float = 60.0) -> str:
     """떠 있는 워커를 claude-mem 자체 restart 명령으로 다시 띄운다. 자동 기동 끔·테스트 환경(SB_MEM_BASE_URL)이면 안 한다.
     결과: 'ok'(재시작 전후 pid 가 다름 — 새 워커라 기동 백필이 돈다), 'noop'(응답은 하지만 pid 그대로 —
@@ -455,14 +461,21 @@ def check_recall(db) -> Dict[str, Any]:
         return {'ok': True, 'msg': '', 'skipped': 'no sample'}
     oid, proj, title = sample
     import urllib.parse
-    url = sb_recalld.base_url() + '/recall?' + urllib.parse.urlencode({'q': title, 'project': proj or '', 'limit': '8'})
-    try:
-        with urllib.request.urlopen(url, timeout=5) as r:
-            got = [it.get('id') for it in json.loads(r.read().decode('utf-8')).get('items', [])]
-    except Exception as e:  # noqa: BLE001
-        return {'ok': False, 'msg': '회수 질의 실패: {}'.format(e)[:120], 'fix': 'recalld'}
+    # limit 20: 같은 세션에서 제목이 비슷한 기록이 여러 건 쌓이면 표본이 8위 밖으로 밀려 '색인 고장' 오경보가 났다
+    # (2026-11-16: #8199가 비슷한 Chroma 잠금 기록 11건 뒤 12위). 이 시험은 순위가 아니라 '찾히는가'를 본다.
+    url = sb_recalld.base_url() + '/recall?' + urllib.parse.urlencode({'q': title, 'project': proj or '', 'limit': '20'})
+    got, err, slow = None, None, False
+    for timeout in (5, 15):   # 한 번 더: 부하·콜드부팅으로 5초를 넘긴 것만으로 '실패' 경고를 띄우지 않는다
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                got = [it.get('id') for it in json.loads(r.read().decode('utf-8')).get('items', [])]
+            break
+        except Exception as e:  # noqa: BLE001
+            err, slow = e, True
+    if got is None:
+        return {'ok': False, 'msg': '회수 질의 실패: {}'.format(err)[:120], 'fix': 'recalld'}
     ok = oid in got
-    return {'ok': ok, 'sample_id': oid, 'returned': got[:8],
+    return {'ok': ok, 'sample_id': oid, 'returned': got[:8], 'slow': slow,
             'msg': '' if ok else '회수 자가 시험 실패 — 최근 기록 #{}이 제목으로도 안 나옴(색인·필터 점검)'.format(oid),
             'fix': None if ok else 'ko'}
 
@@ -470,7 +483,7 @@ def check_recall(db) -> Dict[str, Any]:
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
-    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0}
+    out = {'ok': True, 'days': days, 'injections': 0, 'empty': 0, 'history_hints': 0, 'gate_block': 0, 'gate_pass': 0, 'automation': 0}
 
     def rows(name):
         try:
@@ -486,6 +499,11 @@ def recall_usage(days: int = 7) -> Dict[str, Any]:
             return
 
     for ev in rows('recall.jsonl'):
+        if ev.get('automation'):   # 자동화로 판정해 회수를 건너뛴 줄(M3-T3)은 주입 시도가 아니다
+            out['automation'] += 1
+            continue
+        if ev.get('skip') and 'ids' not in ev and 'failed' not in ev:
+            continue               # 계측(2026-11-17): 짧은 프롬프트·재제출 등 회수를 건너뛴 사유만 적힌 줄도 시도가 아니다
         out['injections'] += 1
         out['empty'] += 0 if ev.get('ids') else 1
         out['history_hints'] += 1 if ev.get('hint') else 0
@@ -498,7 +516,7 @@ def recall_usage(days: int = 7) -> Dict[str, Any]:
 
 
 def uses_ollama() -> bool:
-    """설치기가 Ollama 임베딩(bge-m3)을 켠 PC 인가 — ~/.chroma_env 의 CHROMA_OPENAI_API_KEY=ollama 표시.
+    """설치기가 Ollama 임베딩(bge-m3-ko·bge-m3)을 켠 PC 인가 — ~/.chroma_env 의 CHROMA_OPENAI_API_KEY=ollama 표시.
     기본 임베딩을 쓰는 PC 에서 'Ollama 꺼짐' 경고가 늘 뜨지 않게 한다. SB_HEALTH_OLLAMA=1|0 으로 강제."""
     forced = os.environ.get('SB_HEALTH_OLLAMA')
     if forced in ('0', '1'):
@@ -507,6 +525,80 @@ def uses_ollama() -> bool:
         return 'CHROMA_OPENAI_API_KEY=ollama' in (Path.home() / '.chroma_env').read_text(encoding='utf-8')
     except OSError:
         return False
+
+
+CHROMA_OWNER_GRACE_SEC = int(os.environ.get('SB_HEALTH_CHROMA_OWNER_GRACE', '300'))
+
+
+def _proc_cmdline(pid: int) -> Optional[str]:
+    """pid 의 명령줄. 프로세스가 없거나 못 읽으면 None. (Windows 의 os.kill(pid, 0) 은 프로세스를 죽이므로 쓰지 않는다.)"""
+    try:
+        if os.name == 'nt':
+            r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command',
+                                '(Get-CimInstance Win32_Process -Filter "ProcessId={}").CommandLine'.format(int(pid))],
+                               capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            r = subprocess.run(['ps', '-o', 'command=', '-p', str(int(pid))], capture_output=True, text=True,
+                               timeout=10)
+    except Exception:  # noqa: BLE001
+        return None
+    out = (r.stdout or '').strip()
+    return out or None
+
+
+def _parse_iso(s: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(s).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+
+def check_chroma_owner(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Chroma 쓰기 잠금을 현재 워커가 아닌 다른 claude-mem 워커가 쥐고 있는지(고아 워커).
+    2026-11-09 claude-mem 15.12 업데이트로 기본 포트가 37777→37761 로 바뀌자, 훅이 옛 워커(37777)를 '포트 없는 PID'로
+    보고 PID 파일만 지운 채 새 워커를 띄웠다. 옛 워커는 살아서 잠금을 쥐고 있어 새 워커의 Chroma 연결이 이틀간
+    'already owned by PID … refusing to start a second writer' 로 막혔다(ERROR·WARN 700여 줄, 벡터 동기화 정지).
+    오탐을 막으려고 ① 잠금 PID ≠ 워커 PID ② 잠금 PID 가 claude-mem worker-service 프로세스 ③ 현재 워커가
+    CHROMA_OWNER_GRACE_SEC 넘게 떠 있음 — 셋이 모두 맞을 때만 경고하고, fix 는 잠금 쥔 고아 워커를 끝낸다."""
+    base = sb_config.claude_mem_dir()
+    try:
+        lock = json.loads((base / 'chroma' / '.claude-mem-chroma-writer.lock').read_text(encoding='utf-8'))
+        worker = json.loads((base / 'worker.pid').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'ok': True, 'msg': '', 'skipped': 'no lock or worker.pid'}
+    lock_pid, worker_pid_ = lock.get('pid'), worker.get('pid')
+    if not isinstance(lock_pid, int) or not isinstance(worker_pid_, int) or lock_pid == worker_pid_:
+        return {'ok': True, 'msg': ''}
+    started = _parse_iso(worker.get('startedAt'))
+    now = now or datetime.now(timezone.utc)
+    if started is None or (now - started).total_seconds() < CHROMA_OWNER_GRACE_SEC:
+        return {'ok': True, 'msg': '', 'skipped': 'worker just started'}
+    lock_cmd = _proc_cmdline(lock_pid)
+    if not lock_cmd or 'worker-service' not in lock_cmd:
+        return {'ok': True, 'msg': '', 'skipped': 'lock holder not a live worker'}   # 낡은 잠금은 워커가 스스로 지운다
+    if 'worker-service' not in (_proc_cmdline(worker_pid_) or ''):
+        return {'ok': True, 'msg': '', 'skipped': 'current worker not live'}
+    return {'ok': False, 'lock_pid': lock_pid, 'worker_pid': worker_pid_,
+            'msg': 'Chroma 쓰기 잠금을 고아 워커(PID {})가 쥐고 있음 — 현재 워커(PID {})의 벡터 저장·검색 막힘'.format(
+                lock_pid, worker_pid_),
+            'fix': 'chroma-owner'}
+
+
+def kill_orphan_worker(pid: int) -> bool:
+    """잠금 쥔 고아 워커와 그 자식(chroma-mcp)을 끝낸다. 끝내기 직전에 worker-service 프로세스인지 다시 확인한다."""
+    if 'worker-service' not in (_proc_cmdline(pid) or ''):
+        return False
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(int(pid)), '/T', '/F'], capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            import signal
+            os.kill(int(pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001
+        return False
+    return _proc_cmdline(pid) is None
 
 
 def run_checks(services: bool = True, worker: bool = True, recall: bool = True) -> Dict[str, Any]:
@@ -526,6 +618,7 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         if uses_ollama():
             o = ollama_up()
             out['ollama'] = {'ok': o, 'msg': '' if o else 'Ollama 꺼짐(벡터 저장 중단)', 'fix': None if o else 'ollama'}
+    out['claude-mem-version'] = check_claude_mem_version()
     out['nightly'] = check_nightly()
     out['automemory'] = check_automemory()
     try:
@@ -541,6 +634,7 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
     out['spool'] = check_spool(prev)
     out['chroma-pending'] = check_chroma_pending()
     out['chroma-log'] = check_chroma_log()
+    out['chroma-owner'] = check_chroma_owner()
     out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]
     out['ok'] = not problems
@@ -563,6 +657,10 @@ def fix(result: Dict[str, Any]) -> List[str]:
     wants = {v.get('fix') for v in result.values() if isinstance(v, dict) and v.get('fix')}
     # 아래 기동 복구 전의 워커 상태. 꺼져 있던 워커는 방금 기동이 백필을 하므로 재시작이 필요 없다.
     worker_was_up = result['worker'].get('ok') if isinstance(result.get('worker'), dict) else worker_up()
+    if 'chroma-owner' in wants:
+        pid = (result.get('chroma-owner') or {}).get('lock_pid')
+        # 고아를 끝내면 워커의 다음 Chroma 연결이 낡은 잠금을 지우고 잡는다. 밀린 벡터는 아래 vector-backfill 이 맡는다.
+        done.append('chroma-owner:' + ('ok' if isinstance(pid, int) and kill_orphan_worker(pid) else 'fail'))
     if 'proxy' in wants:
         done.append('proxy:' + ('ok' if ensure_proxy(observer_proxy() or '') else 'fail'))
     if wants & {'worker', 'automemory'}:

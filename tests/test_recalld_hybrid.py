@@ -1,8 +1,13 @@
 """2026-10-20 sb_recalld 하이브리드(키워드+벡터 결합 → 한국어 재순위 섞기) 계약.
 모델·Chroma 없이 가짜 객체로 순서·판정·폴백만 본다."""
 
+import json
+import os
+import sqlite3
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -70,11 +75,52 @@ class RerankerTests(unittest.TestCase):
         self.assertIsNone(reranker(FakeModel([1.0])).order('q', [1], ['a']))
 
 
+class TextsTests(unittest.TestCase):
+    def test_texts_includes_facts_and_bounds_json_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / 'mem.db'
+            con = sqlite3.connect(db_path)
+            con.execute(
+                'CREATE TABLE observations ('
+                'id INTEGER PRIMARY KEY, title TEXT, subtitle TEXT, narrative TEXT, '
+                'facts TEXT, concepts TEXT)'
+            )
+            con.executemany(
+                'INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    (1, 'title one', 'subtitle one', 'narrative one',
+                     json.dumps(['fact alpha', 'fact beta']), json.dumps(['concept alpha'])),
+                    (2, 'title two', None, 'narrative two', None, None),
+                    (3, 'title three', 'subtitle three', None, '[]', '[]'),
+                    (4, 'title four', 'subtitle four', 'narrative four', 'not-json',
+                     json.dumps(['concept delta'])),
+                    (5, 'title five', 'subtitle five', 'narrative five',
+                     json.dumps(['z' * 5000]), json.dumps(['concept five'])),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            with patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': str(db_path)}):
+                with patch.object(sb_recalld, 'TEXT_VARIANT', 'C'):
+                    texts = sb_recalld.Engine._texts([1, 2, 3, 4, 5])
+                default_texts = sb_recalld.Engine._texts([1])
+
+        self.assertIn('fact alpha', texts[1])
+        self.assertIn('concept alpha', texts[1])
+        self.assertEqual(set(texts), {1, 2, 3, 4, 5})
+        self.assertLessEqual(max(map(len, texts.values())), 4000)
+        self.assertEqual(sb_recalld.TEXT_VARIANT, 'C')
+        self.assertIn('fact alpha', default_texts[1])
+
+
 def vectors(col):
     v = sb_recalld.Vectors.__new__(sb_recalld.Vectors)
     v.lock = threading.Lock()
     v.col, v.client, v.stack, v.error = col, None, None, None
+    v.building = threading.Lock()
     v.opened = 10 ** 12   # 갱신 스레드가 뜨지 않게
+    v.next_retry = float('inf')
     return v
 
 
@@ -144,6 +190,17 @@ class EngineHybridTests(unittest.TestCase):
             for p in reversed(patches):
                 p.stop()
 
+    def test_each_recall_logs_stage_timings_without_query_text(self) -> None:
+        import io
+        e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11], texts={10: 'a', 11: 'b', 20: 'c'})
+        err = io.StringIO()
+        with patch.object(sys, 'stderr', err):
+            self.run_recall(e, patches)
+        line = err.getvalue()
+        self.assertRegex(line, r'sb_recalld: recall chars=16 toks=3 tok=\d+ fts=\d+ embed=\d+ vec=\d+ texts=\d+ '
+                               r'rerank=\d+ post=\d+ total=\d+ vectors=on reranked=1 start=\d+\.\d')
+        self.assertNotIn('거래처', line)
+
     def test_shows_hybrid_order_but_gates_on_keyword_top(self) -> None:
         # 벡터만 찾은 20번이 재순위 1위로 보이지만, 주입 판정은 키워드 1위(10번 본문)로 한다.
         e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11],
@@ -176,5 +233,317 @@ class EngineHybridTests(unittest.TestCase):
         self.assertFalse(d['gate']['pass'])
 
 
+class IncrementalSyncTests(unittest.TestCase):
+    """요청 경로의 동기화는 새 기록만 색인·df에 더한다(전체 검사는 기동 때와 FULL_SYNC_EVERY마다)."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = str(Path(temp.name) / 'source.sqlite')
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE TABLE observations (id INTEGER PRIMARY KEY, project TEXT, title TEXT, subtitle TEXT, '
+                       'narrative TEXT, text TEXT, facts TEXT, concepts TEXT, created_at_epoch INTEGER, content_hash TEXT)')
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': self.source, 'SB_HOME': str(Path(temp.name) / 'home'),
+                                      'SB_KO_INDEX': str(Path(temp.name) / 'index.sqlite')})
+        env.start()
+        self.addCleanup(env.stop)
+        hybrid = patch.object(sb_recalld, 'HYBRID', False)
+        hybrid.start()
+        self.addCleanup(hybrid.stop)
+
+    def insert(self, *rows) -> None:
+        with sqlite3.connect(self.source) as db:
+            db.executemany('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                           [(i, 'demo', '', '', '', text, '[]', '[]', 0, f'h{i}') for i, text in rows])
+
+    def full_df(self, e):
+        from collections import Counter
+        df = Counter()
+        with e.ko.open_index(create=False) as conn:
+            for (body,) in conn.execute('SELECT body FROM ko_fts'):
+                df.update(set((body or '').lower().split()))
+        return df
+
+    def test_regular_sync_appends_new_rows_without_a_full_scan(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'), (2, '배포 스크립트를 고쳤다'))
+        e = sb_recalld.Engine()
+        self.insert((3, '색인 동기화를 줄였다'), (4, '회수 지연을 재었다'))
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'ensure_current', side_effect=AssertionError('full scan on the request path')):
+            e._sync_now()
+        self.assertEqual(dict(e.df), dict(self.full_df(e)))
+        self.assertEqual(e.n_docs, 4)
+        self.assertEqual(e.df_max_id, 4)
+
+    def test_full_fallback_inside_append_new_recounts_df(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        with patch.object(e.ko, 'append_new', return_value={'indexed': 1, 'full': True}), \
+                patch.object(e, '_load_df') as recount, patch.object(e, '_add_new_df') as add:
+            e._sync_now()
+        recount.assert_called_once()
+        add.assert_not_called()
+
+    def test_sync_failure_is_logged_not_silent(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = 0.0
+        import io
+        err = io.StringIO()
+        with patch.object(e.ko, 'append_new', side_effect=RuntimeError('locked')), patch.object(sys, 'stderr', err):
+            e._sync_now()
+        self.assertIn('sync failed', err.getvalue())
+        self.assertIn('locked', err.getvalue())
+
+    def test_each_sync_logs_mode_rows_start_and_duration(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        self.insert((2, '회수 지연을 재었다'))
+        e.last_sync = 0.0
+        import io
+        import re
+        err = io.StringIO()
+        with patch.object(sys, 'stderr', err):
+            e._sync_now()
+        self.assertRegex(err.getvalue(), re.compile(r'sb_recalld: sync mode=append rows=1 start=\d+\.\d took=\d+\.\d+s'))
+
+    def test_failed_full_pass_waits_for_the_next_interval(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        import io
+        with patch.object(e.ko, 'ensure_current', side_effect=RuntimeError('busy')) as full, \
+                patch.object(e.ko, 'append_new', return_value={'indexed': 0, 'full': False}) as append, \
+                patch.object(sys, 'stderr', io.StringIO()):
+            e._sync_now()
+            e.last_sync = 0.0
+            e._sync_now()
+        full.assert_called_once()      # 실패해도 17초짜리 전체 검사를 매 주기 다시 하지 않는다
+        append.assert_called_once()
+
+    def test_full_pass_runs_once_the_full_sync_interval_passes(self) -> None:
+        self.insert((1, '검색 색인을 개선했다'))
+        e = sb_recalld.Engine()
+        e.last_sync = e.last_full = 0.0
+        with patch.object(e.ko, 'ensure_current', wraps=e.ko.ensure_current) as full:
+            e._sync_now()
+        full.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class IntentModeTests(unittest.TestCase):
+    LEX = [(10, -9.0, 'work', '거래처 단가 계약 갱신'), (11, -5.0, 'work', '거래처 메모')]
+
+    def run_mode(self, mode):
+        e, patches = engine(self.LEX, [(10, 0.9)], order=[10, 11], texts={10: 'a', 11: 'b'})
+        e.vectors.embed.return_value = [1.0, 0.0]
+        e.intent = {'w': [-1.0, 0.0], 'b': 0.0, 'threshold': 0.0}   # 이 질의는 '일 질문 아님'(점수 -1)
+        env = {'SB_RECALLD_INTENT_MODE': mode} if mode else {}
+        patches.append(patch.dict(os.environ, env))
+        for p in patches:
+            p.start()
+        try:
+            if not mode:
+                os.environ.pop('SB_RECALLD_INTENT_MODE', None)
+            return e.recall('거래처 단가 계약 어떻게 됐어', '', 5)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_shadow_is_default_and_only_records(self) -> None:
+        d = self.run_mode(None)
+        self.assertTrue(d['gate']['pass'])
+        self.assertTrue(d['gate']['intent_block'])
+        self.assertLess(d['gate']['intent'], 0)
+
+    def test_enforce_blocks(self) -> None:
+        d = self.run_mode('enforce')
+        self.assertFalse(d['gate']['pass'])
+        self.assertTrue(d['gate']['intent_block'])
+
+
+class FakeCol:
+    def __init__(self, path):
+        self.oid = 2 if path.endswith('chroma-recalld-b') else 1   # 어느 칸에서 열었는지 결과로 드러낸다
+
+    def query(self, **kwargs):
+        return {'metadatas': [[{'sqlite_id': self.oid, 'doc_type': 'observation'}]], 'distances': [[0.1]]}
+
+    def get(self, **kwargs):
+        return {'embeddings': [[0.0, 0.0]]}
+
+
+class FakeClient:
+    def __init__(self, path, settings=None):
+        self.path, self.closed = path, False
+
+    def get_collection(self, name):
+        return FakeCol(self.path)
+
+    def close(self):
+        self.closed = True
+
+
+class VectorRefreshTests(unittest.TestCase):
+    """2026-11-30: 스냅샷(약 14GB·50초)을 30분마다 새로 뜨며 실패하면 벡터가 꺼지던 문제.
+    하루 1회 조용한 시간에 비어 있는 칸에 새로 뜨고, 다 열린 뒤에만 바꿔 끼운다."""
+
+    def setUp(self) -> None:
+        import contextlib
+        import types
+        import sb_search
+        self.sb_search = sb_search
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / 'source-chroma'
+        env = patch.dict(os.environ, {'SB_HOME': str(Path(temp.name) / 'home'), 'SB_CHROMA_PATH': str(self.source)})
+        env.start()
+        self.addCleanup(env.stop)
+        chromadb = types.ModuleType('chromadb')
+        chromadb.PersistentClient = FakeClient
+        config = types.ModuleType('chromadb.config')
+        config.Settings = lambda **kwargs: kwargs
+        embedding = types.ModuleType('sb_embedding')
+        embedding.register = lambda: None
+        modules = patch.dict(sys.modules, {'chromadb': chromadb, 'chromadb.config': config, 'sb_embedding': embedding})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.copies = []
+        self.fail_copy = False
+        self.during = None
+
+        def snapshot(path, snapshot_path=None, ttl=None):
+            self.copies.append((Path(snapshot_path), ttl))
+
+            @contextlib.contextmanager
+            def copy():
+                if self.during:
+                    self.during()
+                if self.fail_copy:
+                    raise sqlite3.OperationalError('database is locked')
+                yield str(snapshot_path)
+            return copy()
+        fake = patch.object(sb_search, '_vector_snapshot', side_effect=snapshot)
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.slot_a, self.slot_b = sb_recalld.Vectors.slots()
+
+    def make(self):
+        with patch.object(sb_recalld.Vectors, 'refresh'):   # 생성자의 첫 적재 스레드는 막고 직접 부른다
+            return sb_recalld.Vectors()
+
+    def complete_slot(self, slot, created):
+        import contextlib
+        slot.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(slot / 'chroma.sqlite3')) as conn:
+            conn.execute('CREATE TABLE segments (id TEXT, scope TEXT)')
+            conn.commit()
+        meta = dict(created_at_epoch=created, source_path=str(self.source), source_generation='g',
+                    source_mtime=0, bytes=1, files=self.sb_search._file_manifest(slot))
+        (slot / 'snapshot_meta.json').write_text(json.dumps(meta), encoding='utf-8')
+
+    def test_failed_refresh_keeps_old_collection_and_vectors_on(self) -> None:
+        v = self.make()
+        v.refresh()
+        old_col, old_client = v.col, v.client
+        self.fail_copy = True
+        v.refresh()
+        self.assertIs(v.col, old_col)
+        self.assertFalse(old_client.closed)
+        self.assertEqual(v.search('q', 3), [(1, 0.9)])
+        self.assertIn('locked', v.error)
+        h = v.health()
+        self.assertTrue(h['vectors'])
+        self.assertIsNotNone(h['vectors_age_s'])
+        self.assertAlmostEqual(h['vectors_next_retry_s'], 120, delta=5)
+
+    def test_successful_refresh_swaps_slot_and_closes_old_client(self) -> None:
+        v = self.make()
+        v.refresh()
+        first = v.client
+        v.refresh()
+        self.assertEqual([slot for slot, _ in self.copies], [self.slot_a, self.slot_b])
+        self.assertEqual({ttl for _, ttl in self.copies}, {0})
+        self.assertTrue(first.closed)
+        self.assertFalse(v.client.closed)
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+        v.refresh()
+        self.assertEqual(self.copies[-1][0], self.slot_a)   # 다음엔 다시 쉬고 있는 칸으로
+
+    def test_search_during_build_uses_old_collection(self) -> None:
+        v = self.make()
+        v.refresh()
+        seen = {}
+
+        def during():
+            seen['locked'] = v.lock.locked()
+            seen['hits'] = v.search('q', 3)
+        self.during = during
+        v.refresh()
+        self.assertFalse(seen['locked'])
+        self.assertEqual(seen['hits'], [(1, 0.9)])
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+
+    def test_backoff_doubles_to_cap_and_resets(self) -> None:
+        v = self.make()
+        self.fail_copy = True
+        seen = []
+        for _ in range(6):
+            v.refresh()
+            seen.append(v.backoff)
+        self.assertEqual(seen, [120, 240, 480, 960, 1800, 1800])
+        self.assertIsNone(v.col)
+        self.assertFalse(v.due(v.next_retry - 1))
+        with patch.object(sb_recalld, '_local_hour', return_value=12):
+            self.assertTrue(v.due(v.next_retry + 1))   # 벡터가 없으면 시간대와 상관없이 다시 시도
+        self.fail_copy = False
+        v.refresh()
+        self.assertIsNotNone(v.col)
+        self.assertEqual((v.backoff, v.next_retry, v.error), (0.0, 0.0, None))
+        self.assertIsNone(v.health()['vectors_next_retry_s'])
+
+    def test_refresh_only_when_old_and_inside_quiet_window(self) -> None:
+        self.assertEqual([h for h in range(24) if sb_recalld._quiet_hour(h, (3, 6))], [3, 4, 5])
+        self.assertEqual([h for h in range(24) if sb_recalld._quiet_hour(h, (23, 2))], [0, 1, 23])
+        v = self.make()
+        v.refresh()
+        now = v.opened + sb_recalld.VEC_REFRESH + 1
+        with patch.object(sb_recalld, '_local_hour', return_value=4):
+            self.assertTrue(v.due(now))
+            self.assertFalse(v.due(v.opened + 60))      # 하루가 안 된 스냅샷은 그대로 쓴다
+        with patch.object(sb_recalld, '_local_hour', return_value=7):
+            self.assertFalse(v.due(now))
+        self.fail_copy = True
+        v.refresh()
+        self.assertIsNotNone(v.col)
+        retry = v.next_retry + sb_recalld.VEC_REFRESH + 1   # 실패 뒤 대기를 넘긴 시점
+        with patch.object(sb_recalld, '_local_hour', return_value=4):
+            self.assertFalse(v.due(v.next_retry - 1))
+            self.assertTrue(v.due(retry))
+        with patch.object(sb_recalld, '_local_hour', return_value=12):
+            self.assertFalse(v.due(retry))
+
+    def test_startup_reuses_fresh_complete_slot_without_copy(self) -> None:
+        now = time.time()
+        self.complete_slot(self.slot_a, now - 7200)
+        self.complete_slot(self.slot_b, now - 60)
+        v = self.make()
+        v.refresh()
+        self.assertEqual(self.copies, [])
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertAlmostEqual(v.opened, now - 60, delta=1)
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+        v.refresh()
+        self.assertEqual(self.copies[0][0], self.slot_a)   # 갱신은 쉬고 있는 칸으로
+
+    def test_startup_copies_when_slots_are_stale(self) -> None:
+        self.complete_slot(self.slot_b, time.time() - sb_recalld.VEC_REFRESH - 60)
+        v = self.make()
+        v.refresh()
+        self.assertEqual([slot for slot, _ in self.copies], [self.slot_a])
+        self.assertEqual(v.slot, self.slot_a)

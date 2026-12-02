@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -192,6 +193,63 @@ class OffParityAndReadonlyTests(BriefingBase):
         self.assertEqual((code, j['status']), (2, 'error'))
         code, j, _ = self.cli('--scope', '', '--json')
         self.assertEqual((code, j['status']), (2, 'error'))
+
+
+class RelevanceSelectionTests(BriefingBase):
+    def _heads_and_prompts(self):
+        heads = [
+            ('alpha.one', '무관한 첫 사실'),
+            ('beta.two', '무관한 둘째 사실'),
+            ('gamma.three', '무관한 셋째 사실'),
+            ('omega.four', '무관한 넷째 사실'),
+            ('zeta.backup', '구글 드라이브 오프사이트 백업'),
+            ('zeta.curation', '큐레이터가 부족한 내용을 보강'),
+            ('zeta.grok', 'Grok 원격 리뷰 게이트'),
+            ('zeta.recall', '최근 프롬프트 회수 게이트'),
+        ]
+        for key, body in heads:
+            self.put_head('alpha', key, body)
+        db = self.tmp / 'claude-mem.db'
+        with sqlite3.connect(db) as con:
+            con.executescript(
+                'CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, project TEXT);'
+                'CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, session_db_id INTEGER, '
+                'prompt_text TEXT, created_at_epoch INTEGER);'
+            )
+            con.execute('INSERT INTO sdk_sessions VALUES (1, ?)', ('alpha',))
+            con.execute(
+                'INSERT INTO user_prompts VALUES (1, 1, ?, ?)',
+                ('백업 큐레이터 Grok 회수 작업을 이어서 진행해줘', int(time.time() * 1000)),
+            )
+        self.env['SB_CLAUDE_MEM_DB'] = str(db)
+
+    def test_relevance_mode_selects_recent_prompt_topics_and_default_is_unchanged(self):
+        self._heads_and_prompts()
+        code, default, _ = self.cli('--scope', 'alpha', '--json')
+        self.assertEqual(code, 0)
+        for key in ('alpha.one', 'beta.two', 'gamma.three', 'omega.four'):
+            self.assertIn(key, default['text'])
+        for key in ('zeta.backup', 'zeta.curation', 'zeta.grok', 'zeta.recall'):
+            self.assertNotIn(key, default['text'])
+        self.env['SB_BRIEFING_SELECT'] = 'relevance'
+        code, relevant, _ = self.cli('--scope', 'alpha', '--json')
+        self.assertEqual(code, 0)
+        for key in ('zeta.backup', 'zeta.curation', 'zeta.grok', 'zeta.recall'):
+            self.assertIn(key, relevant['text'])
+        for key in ('alpha.one', 'beta.two', 'gamma.three', 'omega.four'):
+            self.assertNotIn(key, relevant['text'])
+        self.assertEqual(relevant['omitted'], default['omitted'])
+
+    def test_relevance_mode_falls_back_when_prompt_db_is_missing(self):
+        self._heads_and_prompts()
+        self.env['SB_CLAUDE_MEM_DB'] = str(self.tmp / 'missing.db')
+        code, default, _ = self.cli('--scope', 'alpha', '--json')
+        self.assertEqual(code, 0)
+        self.env['SB_BRIEFING_SELECT'] = 'relevance'
+        code, fallback, _ = self.cli('--scope', 'alpha', '--json')
+        self.assertEqual(code, 0)
+        self.assertEqual(fallback['text'], default['text'])
+        self.assertEqual(fallback['omitted'], default['omitted'])
 
 
 if __name__ == '__main__':

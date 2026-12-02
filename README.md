@@ -20,7 +20,7 @@ Claude Code와 Codex 세션에서 쌓인 작업 기록을 **다음 세션의 에
 ```
 [캡처]  Claude Code 훅 ─┐          Codex 훅(자동화 exec 제외) ─┐
                         └→ claude-mem worker → LLM이 도구 사용을 '관측'으로 요약
-[저장]  ~/.claude-mem/claude-mem.db (SQLite) + Chroma 벡터(bge-m3, 다국어)
+[저장]  ~/.claude-mem/claude-mem.db (SQLite) + Chroma 벡터(BGE-m3-ko, 한국어 추가학습 bge-m3)
 [파생]  ~/.secondbrain/index  한국어 형태소 색인(Kiwi) · 벡터 스냅샷
 [상태]  ~/.secondbrain/state.db  "지금 참인 사실" — 제안 → 검증 → 채택 (근거가 있어야 채택)
         ~/.secondbrain/loops     미결
@@ -31,7 +31,7 @@ Claude Code와 Codex 세션에서 쌓인 작업 기록을 **다음 세션의 에
 ```
 
 - **관측 로그(claude-mem)** 는 "그때 무슨 일이 있었나", **상태층** 은 "지금 무엇이 참인가"를 맡는다. 사용자 결정은 실제 발화를 인용해 검증된 뒤에만 `user-confirmed`로 채택된다.
-- 검색은 한국어 형태소 색인과 벡터를 RRF로 합친다. claude-mem 기본 임베딩(영어 전용 MiniLM)은 한국어 회수율이 거의 0이라, 설치 때 Ollama `bge-m3`로 컬렉션을 미리 만든다.
+- 검색은 한국어 형태소 색인과 벡터를 RRF로 합친다. claude-mem 기본 임베딩(영어 전용 MiniLM)은 한국어 회수율이 거의 0이라, 설치 때 Ollama `bge-m3-ko`(BGE-m3-ko)로 컬렉션을 미리 만든다.
 
 ## 요구사항
 
@@ -58,8 +58,8 @@ irm https://raw.githubusercontent.com/fivetaku/secondbrain-kit/main/bootstrap.ps
 
 설치가 하는 일 (모두 멱등, 바꾸는 설정 파일은 `.sbkit-bak-<시각>`으로 백업):
 1. `~/.secondbrain/.venv` 생성, 상태층 DB 초기화
-2. `npx claude-mem install` — Claude Code 플러그인 등록, bun/uv 설치. 이어서 chroma-mcp 고정 도구 설치(`uv tool install … --with "pydantic<2.14" chroma-mcp==0.2.6`) — 2026-10-12에 uvx가 pydantic 2.14를 받아 오자 chroma-mcp 0.2.6이 시작하자마자 ImportError로 죽고 벡터 동기화가 4시간 넘게 멈췄다. claude-mem 워커는 자기 인자로 chroma-mcp를 띄우지만, 조건에 맞는 설치 도구가 있으면 uvx가 그것을 다시 쓰므로 고정이 워커에도 걸린다([docs/embedding.md](docs/embedding.md#chroma-mcp-버전-고정))
-3. `ollama pull bge-m3`, Chroma 컬렉션을 다국어 임베딩으로 선생성, `~/.chroma_env`
+2. `npx claude-mem@<권장판> install`(권장판은 `bin/sb_claude_mem.py`의 `RECOMMENDED`, `SBKIT_CLAUDE_MEM_VERSION`으로 바꿀 수 있다) — Claude Code 플러그인 등록, bun/uv 설치. 이어서 chroma-mcp 고정 도구 설치(설치된 워커의 인자 + `pydantic<2.14`로 `uv tool install`, 기준값은 `bin/sb_claude_mem.py`) — 2026-10-12에 uvx가 pydantic 2.14를 받아 오자 chroma-mcp 0.2.6이 시작하자마자 ImportError로 죽고 벡터 동기화가 4시간 넘게 멈췄다. claude-mem 워커는 자기 인자로 chroma-mcp를 띄우지만, 조건에 맞는 설치 도구가 있으면 uvx가 그것을 다시 쓰므로 고정이 워커에도 걸린다([docs/embedding.md](docs/embedding.md#chroma-mcp-버전-고정))
+3. BGE-m3-ko GGUF를 받아 Ollama `bge-m3-ko` 생성(실패 시 `bge-m3`), Chroma 컬렉션을 한국어 임베딩으로 선생성, `~/.chroma_env`
 4. claude-mem 설정(한국어 관측 모드, 주입량) — 이미 있는 값은 건드리지 않음
 5. Claude Code 훅 6종 (`~/.claude/settings.json`, 기존 훅은 보존): SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure(오류 시점 회수)는 Claude Code 2.1.119 이상에서만 걸고, 그보다 낮으면 5종이다 — 2.1.101 이전 버전은 모르는 이벤트가 하나라도 있으면 settings.json 전체를 무시하기 때문이다. 같은 역할의 사용자 훅이 이미 있으면 그 이벤트는 건너뛴다
 6. Codex: claude-mem 플러그인(검색 MCP·스킬) 설치, 플러그인 훅은 끄고 키트의 캡처 훅으로 대체(`codex exec` 자동화 제외), **훅 신뢰 등록**까지 자동. 키트 훅은 SessionStart(브리핑)·UserPromptSubmit(회수)이고, 오류 시점 회수·회상 게이트는 Claude 전용이다
@@ -68,6 +68,13 @@ irm https://raw.githubusercontent.com/fivetaku/secondbrain-kit/main/bootstrap.ps
 상주 회수 서버(`sb_recalld`)는 스케줄로 띄우지 않는다. 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄우고, 6시간 질의가 없으면 스스로 꺼진다.
 
 설치 뒤: `./install.sh --doctor` 로 전 항목 점검 → 새 Claude/Codex 세션을 열고 아무 도구나 한 번 쓰면 캡처가 시작된다.
+
+## 단계 셋업 (`sb setup`)
+
+설치 끝(`[12]`)에서 다섯 단계를 같은 순서·같은 판정으로 돈다: 1 설치 점검 → 2 자료 등록(과거 세션은 작업 폴더·시각·건수만, 폴더·회의록·링크) → 3 분류·필터(같은 seed 50건 표본) → 4 레이어 구성(볼트 구성안 승인) → 5 검증(회수 기록). 단계마다 수치 문턱으로 `pass`·`stop`·`pending`을 남기고, 멈춘 단계는 고치거나 이유를 적고 넘긴다(`sb setup accept N --reason`). 에이전트에게는 `/secondbrain-setup`. 자세한 표는 [SETUP.md](SETUP.md#6단계-단계-셋업-sb-setup).
+
+- 과거 세션은 기본으로 색인하지 않는다(`sb sources select <id>`로 고른 것만). 민감 신호가 있는 파일 이름·폴더는 건너뛴다.
+- 회의록은 머리에 `sensitivity: public`이 있을 때만 색인한다(`sb meeting index`·`sb meeting search`). 한국어 임베딩이 없으면 키워드 색인만 써서 적중이 낮다.
 
 ## 매일 쓰는 명령 (`sb`)
 
@@ -89,6 +96,25 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 
 에이전트는 규칙 블록을 보고 이 명령들을 스스로 쓴다. 사람이 직접 칠 일은 드물다.
 
+## 볼트 구성 (`sb vault`)
+
+설치기는 적재(캡처·임베딩·훅·회수 서버)만이 아니라 볼트도 만든다. 볼트는 기록을 프로젝트(scope)별로 나누고, 레이어마다 어느 프로젝트를 다룰지 정한 구성이다. 정본은 `~/.secondbrain/config/vault.json` 한 파일이다.
+
+- 설치기 11단계(`--no-vault`로 끔)
+  - `sb vault init`으로 기본 볼트를 만든다. 이미 있으면 그대로 둔다.
+  - `sb vault analyze`로 이 PC의 기록을 읽는다(읽기 전용).
+  - 기록이 충분하면 `sb vault plan`의 구성안 요약을 보여 준다. **적용은 하지 않는다.**
+- 분석 대상: claude-mem 세션의 작업 폴더, 관측 꼬리표, git 최상위, Claude Code 자동 메모리. 이걸로 프로젝트 후보·별칭·상태층 쓰기 대상·규칙층 대상을 뽑는다. 홈·임시·에이전트 내부 폴더는 scope로 제안하지 않는다.
+- LLM(선택): `SB_VAULT_LLM_URL`·`SB_VAULT_MODEL`(없으면 교정 감지 설정)을 쓴다. 폴더 이름이 흔해서(`src`, `app` 등) 이름을 정하기 애매한 후보만 묻고, 폴더 이름 조각만 보낸다. `SB_VAULT_LLM=off`면 쓰지 않는다.
+- 적용: `sb vault apply`는 요약을 보여 주고 `yes`를 받는다. 에이전트는 `sb vault apply --plan <파일> --yes --hash <앞 12자>`를 쓰며, 사용자가 본 해시와 같을 때만 적용된다.
+  - 순서: 백업 → 병합 쓰기 → 검증 → 실패 시 자동 되돌리기
+  - 기존 별칭과 `SB_STATE_PILOT_SCOPES`는 덮어쓰지 않고, 다른 값이면 충돌로 보고만 한다.
+  - claude-mem 수집 제외는 바꾸지 않는다.
+- 되돌리기: `sb vault rollback`. 적용 뒤 사용자가 고친 파일이 있으면 멈추고, `--force`로 강제한다.
+- 상태층 쓰기 대상: 기본(`--state-write all`)은 env를 바꾸지 않는다(전 scope 허용). `--state-write listed`면 최근 30일 활동이 있는 scope만 허용하는 목록을 만든다.
+- 재분석 알림: 기본 볼트인데 관측이 500건을 넘었거나, 구성 뒤 기록이 1.5배·2,000건 이상 늘면 세션 시작에 한 줄 뜬다. 하루 1회 이하이고 `SB_VAULT_NUDGE=0`으로 끈다.
+- 현재 상태: `sb vault status`.
+
 ## 기록층 감시 (`sb health`)
 
 기록이 들어가는 길이나 꺼내 쓰는 길이 막혀도 겉으로는 아무 일 없어 보인다(회수는 계속 되지만 새 기록이 안 쌓이거나, 낡은 판만 나온다). 그래서 막힌 곳을 알려 주고 스스로 고친다.
@@ -96,7 +122,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 | 점검 | 실패하면 |
 |---|---|
 | claude-mem 워커, 관찰기 프록시(`~/.claude-mem/.env`의 `ANTHROPIC_BASE_URL`이 있을 때) | 새 기록이 생기지 않는다 |
-| Ollama(설치기가 bge-m3 임베딩을 켠 PC만) | 의미 검색에 새 기록이 안 잡힌다 |
+| Ollama(설치기가 BGE-m3-ko 임베딩을 켠 PC만) | 의미 검색에 새 기록이 안 잡힌다 |
 | 야간 배치 결과·신선도 | 메모리 동기화·색인이 밀린다 |
 | 메모리 동기화 대기 · 벡터 미반영 · 한국어 색인 지연 | 회수 결과가 낡은 판에 머문다 |
 | 훅 대기열 정체·만료 | 세션 기록이 유실된다 |
@@ -108,6 +134,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 - 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고, 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
+- `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
 - 끄기: `SB_HEALTH=0`(세션 시작 점검 전부. `sb health`·야간 health 단계는 그대로 돈다) · `SB_HEALTH_AUTOFIX=0`(자동 복구만) · `SB_WORKER_AUTOSTART` / `SB_OLLAMA_AUTOSTART` / `SB_PROXY_AUTOSTART=0`(개별 기동)
 
 ## 회수 서버·오류 회수·교정 감지
@@ -119,7 +146,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 - 형태소 색인과 벡터 스냅샷을 합친 뒤 관련도 문턱을 넘는 결과만 주입한다(질의 명사가 1위 기록에 3개 이상, 또는 2개 이상이면서 질의의 60% 이상 일치. 겹친 단어 중 드문 단어가 하나는 있어야 한다).
 - 재순위(선택): venv에 `sentence-transformers`가 있고 재순위 모델(기본 `nlpai-lab/KURE-Reranker-nano`)이 로컬 캐시에 있을 때만 켜진다. 키트는 둘 다 설치하지 않으며, 없으면 합친 순위를 그대로 쓴다.
 - 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 질의가 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
-- 대기 시간: 프롬프트별 회수는 서버 응답을 3초(`SB_RECALLD_TIMEOUT`) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
+- 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
 
 ### 오류 시점 회수
 
@@ -158,9 +185,13 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_MAX` | `5` | 회수 목록 최대 줄 수 |
 | `SB_RECALL_BODIES` | `3` | 요지를 붙일 상위 건수. `0`이면 제목만 |
 | `SB_RECALL_BACKEND` | `recalld` | `worker`면 상주 서버 대신 claude-mem 워커 의미 검색(관련도 문턱 없음) |
+| `SB_RECALL_TRACE` | `1` | `0`이면 단계별 계측(`logs/recall.jsonl`의 `trace`·`skip`·`recalld`·`backend`와 건너뜀 줄, `logs/injection.jsonl`의 층별 필드)을 남기지 않는다. 주입 동작은 어느 쪽이든 같다 |
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
-| `SB_RECALLD_TIMEOUT` | `3` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 15초). 0 이하나 숫자가 아니면 3 |
+| `SB_RECALLD_TIMEOUT` | `5` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 30초). 0 이하나 숫자가 아니면 5 |
+| `SB_RECALL_ORDER` | `date` | 회수 주입 순서. `date`는 같은 프로젝트 먼저, 그 안에서 날짜 최신순. `relevance`는 회수 서버의 관련도 순서를 지키고 같은 프로젝트만 앞으로(실험, 측정 뒤 기본값 결정) |
+| `SB_RECALL_ROOT_PROJECT` | `0` | `1`이면 하위 폴더에서 연 세션도 워크스페이스 루트(경로 별칭 → `.git`·`CLAUDE.md`·`AGENTS.md`가 있는 폴더) 이름으로 회수하고 `sb save`도 그 이름으로 저장한다(실험) |
+| `SB_RECALLD_INTENT_MODE` | `shadow` | 질의 의도 판정기(`bin/sb_intent.py`). 모델 파일이 있을 때만 켜지고, `shadow`는 점수만 기록하며 `enforce`일 때만 '일 질문이 아닌' 프롬프트의 주입을 막는다 |
 | `SB_RECALLD_PORT` | `37791` | 상주 회수 서버 포트 |
 | `SB_RECALLD_URL` | 없음 | 오류 시점 회수와 `sb context`가 쓸 회수 서버 주소(없으면 `http://127.0.0.1:<SB_RECALLD_PORT>`). 프롬프트별 회수는 이 값을 쓰지 않는다 |
 | `SB_RECALLD_IDLE_HOURS` | `6` | 이 시간 동안 질의가 없으면 서버가 스스로 꺼진다 |
@@ -195,6 +226,9 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | **기타** | | |
 | `SB_RULES_DIR` | `$SB_HOME/rules` | 규칙층 폴더(`sb rules`가 쓰고 `sb search --mode rules`가 읽는다) |
 | `SB_PROJECT_ALIASES` | `$SB_HOME/config/project_aliases.json` | scope 별칭 파일 위치 |
+| `SB_VAULT_LLM` | `auto` | `off`면 `sb vault analyze`가 LLM을 쓰지 않는다(경로 설정이 없어도 쓰지 않는다) |
+| `SB_VAULT_LLM_URL`, `SB_VAULT_MODEL`, `SB_VAULT_LLM_KEY` | 없음 | 볼트 분석의 이름 다듬기 LLM(OpenAI 호환). 없으면 교정 감지 설정을 쓴다 |
+| `SB_VAULT_NUDGE` | `1` | `0`이면 세션 시작의 볼트 재분석 알림을 끈다 |
 | `SB_OLLAMA_URL` | `http://127.0.0.1:11434` | 기록층 감시가 확인하는 Ollama 주소 |
 | `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수 |
 | `SB_SAVE_ALLOW_EXCLUDED` | 없음 | `1`이면 수집 제외 프로젝트에도 `sb save`를 허용한다(기본은 차단) |
@@ -226,4 +260,5 @@ codex plugin remove claude-mem@claude-mem-local
 ## 검증 상태
 
 - macOS: 전체 테스트 423개 통과(스킵 4, 2026-10-30), 격리 홈에서 실제 설치·재설치(멱등)·제거·doctor 확인, 실제 Codex 세션 캡처와 exec 제외 확인.
-- Windows: 코드 경로(잠금·프로세스 종료·경로·스케줄러·Codex `commandWindows`)는 작성했지만 **실기기 미검증**. 처음 설치하는 Windows에서는 `--doctor` 결과를 꼭 확인할 것. 사용자 폴더 이름에 공백이 있으면 Codex는 2026-07 이후 버전(0.15x)이어야 훅이 돈다.
+- Windows: 코드 경로(잠금·프로세스 종료·경로·스케줄러·Codex `commandWindows`)는 작성했지만 **실기기 미검증**. 처음 설치하는 Windows에서는 `--doctor` 결과를 꼭 확인할 것. Windows에서 Chroma 잠금 충돌(`already owned by PID`)이 보이면 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md). 사용자 폴더 이름에 공백이 있으면 Codex는 2026-07 이후 버전(0.15x)이어야 훅이 돈다.
+- claude-mem 15.18.3·17.0.2: 키트의 DB 읽기 경로만 확인했다(캡처·벡터 동기화 미확인). 캡처까지 확인한 범위는 13.24.23~13.34.2. 자세한 내용은 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md)의 '15.x 확인 범위'.

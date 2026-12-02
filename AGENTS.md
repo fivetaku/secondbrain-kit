@@ -8,8 +8,9 @@
 ```
 Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) ─┐
                 └→ claude-mem worker(127.0.0.1:<포트>) → LLM이 도구 사용을 '관측'으로 요약
-저장   ~/.claude-mem/claude-mem.db + ~/.claude-mem/chroma (bge-m3 via Ollama /v1)
-파생   ~/.secondbrain/index/ko_fts.sqlite (한국어 색인), index/chroma-snapshot
+저장   ~/.claude-mem/claude-mem.db + ~/.claude-mem/chroma (bge-m3-ko via Ollama /v1)
+파생   ~/.secondbrain/index/ko_fts.sqlite (한국어 색인), index/chroma-snapshot,
+       index/chroma-recalld·chroma-recalld-b (회수 서버 벡터 두 칸: 하루 1회 3~6시에 쉬는 칸으로 새로 떠 바꿔 끼움, 실패하면 이전 칸 유지)
 상태   ~/.secondbrain/state.db (확정 사실: 제안→검증→채택), ~/.secondbrain/loops (미결), ~/.secondbrain/rules (규칙층, 생성물)
 회수   bin/sb_recalld.py 상주 회수 서버(127.0.0.1:37791, 형태소 색인+벡터, 재순위는 패키지·모델이 있을 때만). 세션 시작·sb recall 때 뜨고 6시간 유휴면 종료
 주입   hooks/session_context.py (세션 시작 브리핑·기록층 경고·못 알린 교정 후보), hooks/sb_recall.py (프롬프트별 ID·제목, 교정 감지 판정기 기동),
@@ -31,7 +32,8 @@ Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) �
 |---|---|
 | `bootstrap.sh` / `bootstrap.ps1` | GitHub 한 줄 설치 진입점(clone/pull → install) |
 | `install.sh` / `install.ps1` | uv 확보 후 `installer/install.py` 실행 |
-| `installer/install.py` | 설치·제거(`--uninstall`)·점검(`--doctor`). 모든 단계 멱등, 설정 파일은 `.sbkit-bak-<시각>` 백업. chroma-mcp 고정 도구(`uv tool install`, pydantic<2.14)도 여기서 깐다 |
+| `installer/install.py` | 설치·제거(`--uninstall`)·점검(`--doctor`). 모든 단계 멱등, 설정 파일은 `.sbkit-bak-<시각>` 백업. chroma-mcp 고정 도구(`uv tool install`, 설치된 워커 인자 + pydantic<2.14)도 여기서 깐다 |
+| `bin/sb_claude_mem.py` | claude-mem 권장판·키트 검증 범위·chroma-mcp 워커 인자의 기준값과 worker-service.cjs 파서. claude-mem 새 버전을 검증하면 `TESTED` 상한과 `tests/fixtures/claude-mem/` 조각을 함께 갱신한다 |
 | `installer/doctor.py` | 설치 상태 점검(읽기 전용) |
 | `installer/codex_trust.py` | Codex 훅 신뢰 등록·목록·끄기·되돌리기 (app-server JSON-RPC) |
 | `bin/sb.py` | `sb` 단일 CLI |
@@ -70,24 +72,26 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | claude-mem 훅 실패 | `~/.claude-mem/logs/runner-errors.log` |
 | 관측 생성 LLM 상태 | `~/.claude-mem/observer-health.json` |
 | 야간 배치 | `~/.secondbrain/logs/nightly.log`, `nightly_status.json` (status: ok/partial/failed/skipped) |
-| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음) |
+| 주입량 계측 | `~/.secondbrain/logs/injection.jsonl` (본문 없음. 층별: `l2_keys`·`l1_ids`·`l3_titles`·`corrections`) |
 | 회수 활용·게이트 판정 | `~/.secondbrain/logs/recall.jsonl`, `logs/recall-gate.jsonl` |
+| 회수 단계별 탈락 사유 | `logs/recall.jsonl`의 `trace`(후보별 단계)·`skip`(건너뛴 사유)·`recalld`(서버 무응답 이유). 끄기 `SB_RECALL_TRACE=0` |
 | 오류 시점 회수 | `~/.secondbrain/logs/error_recall.jsonl` (서명 해시·기록 ID만) |
 | 교정 후보 대기열 / 판정 LLM 설정 | `~/.secondbrain/index/correction_candidates.jsonl` / `index/correction_llm.json` |
 | 기록층 점검 결과 | `~/.secondbrain/logs/health.json` |
 | 저장 저널 | `~/.secondbrain/logs/memory_journal.jsonl` |
 | 스케줄 로그(맥) | `~/.secondbrain/logs/<잡>.launchd.log` |
+| 스케줄 로그(윈도우) | `~/.secondbrain/logs/<잡>.task.log` (`bin/sb_task.py`가 창 없이 돌리며 남김) |
 
 ## 증상별 수리
 
 | 증상 | 확인 | 조치 |
 |---|---|---|
-| 세션 기록이 안 쌓임(Claude) | worker 로그에 `INIT_COMPLETE` 없음, `runner-errors.log` | `~/.claude/settings.json`에 claude-mem 플러그인 활성(`enabledPlugins`), `npx claude-mem@13.24.23 repair` |
+| 세션 기록이 안 쌓임(Claude) | worker 로그에 `INIT_COMPLETE` 없음, `runner-errors.log` | `~/.claude/settings.json`에 claude-mem 플러그인 활성(`enabledPlugins`), `npx claude-mem@<설치판> repair`(설치판은 `python bin/sb_claude_mem.py`의 `installed`) |
 | 세션 기록이 안 쌓임(Codex) | `codex_trust.py list`에서 키트 훅이 `trusted`인지 | 미신뢰면 `codex_trust.py trust --match "<키트 경로>"`. exec 세션은 설계상 제외(`SB_CODEX_CAPTURE_EXEC=1`로 강제) |
 | 특정 폴더만 안 쌓임 | 로그에 `Project excluded from tracking` | `~/.claude-mem/settings.json`의 `CLAUDE_MEM_EXCLUDED_PROJECTS` |
-| 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, `ollama pull bge-m3`, `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
+| 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, 설치기 재실행(4단계가 bge-m3-ko 준비), `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
 | 벡터 동기화 멈춤(새 기록이 의미 검색에 안 잡힘) | doctor `chroma-mcp 기동` ❌(eval_type_backport ImportError), `sb health`의 chroma-pending·chroma-log | `./install.sh` 재실행(chroma-mcp 고정 도구 설치). 밀린 대기분은 원인을 없앤 뒤 claude-mem 워커가 다시 떠야 채워진다 |
-| 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 3초)을 올린다 |
+| 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 5초)을 올린다. 질의는 프롬프트 앞 `SB_RECALL_QUERY_CHARS`(기본 700자)까지 보낸다 |
 | 교정 감지 알림이 전혀 없음 | `index/correction_llm.json` 또는 `SB_CORRECTION_LLM_URL`·`SB_CORRECTION_MODEL` | 설정이 없으면 원래 꺼져 있다(정상). 켜는 법은 README "교정 감지" |
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |
 | 브리핑이 안 뜸 | `sb search --mode current`, `sb search --mode next` | 확정 사실·미결이 없으면 원래 주입하지 않는다(정상) |

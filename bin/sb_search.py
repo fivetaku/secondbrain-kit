@@ -53,8 +53,8 @@ def _flock(stream: Any, operation: int, timeout: float = 10.0) -> None:
         raise TimeoutError('freshness lock timed out: ' + str(stream.name)) from None
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.3)
+def _connect(path: Path, timeout: float = 0.3) -> sqlite3.Connection:
+    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -152,11 +152,12 @@ def _clone_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
-def _snapshot_metadata(snapshot: Path, source: Path) -> Optional[Dict[str, Any]]:
+def _snapshot_metadata(snapshot: Path, source: Path, check_mtime: bool = True) -> Optional[Dict[str, Any]]:
     """Reject incomplete metadata and changed snapshot files without copying.
 
     수 GB 파일의 PRAGMA quick_check(실측 8~21초) 대신, 생성 때 기록한 files 목록의
     크기·mtime_ns 가 모두 그대로인지만 본다. files 가 없는 옛 메타는 None(한 번 재생성).
+    check_mtime=False 는 크기만 본다 — sb_recalld 전용 칸은 Chroma 가 열어 두는 동안 mtime 이 바뀐다.
     """
     try:
         meta = json.loads((snapshot / 'snapshot_meta.json').read_text(encoding='utf-8'))
@@ -173,7 +174,7 @@ def _snapshot_metadata(snapshot: Path, source: Path) -> Optional[Dict[str, Any]]
             return None
         for path, size, mtime_ns in entries:
             stat = path.stat()  # 없으면 OSError → None
-            if stat.st_size != size or stat.st_mtime_ns != mtime_ns:
+            if stat.st_size != size or (check_mtime and stat.st_mtime_ns != mtime_ns):
                 return None
         with closing(_connect(snapshot / 'chroma.sqlite3')) as connection:
             # Chroma persists each vector segment in a directory bearing its id.
@@ -208,12 +209,16 @@ def _chroma_generation(source: sqlite3.Connection, path: Path) -> str:
 
 
 @contextmanager
-def _vector_snapshot(path: Path) -> Iterator[str]:
+def _vector_snapshot(path: Path, snapshot_path: Optional[str] = None,
+                     ttl: Optional[float] = None) -> Iterator[str]:
     """Cache SQLite backups and segment copies; pin readers through client.close().
 
     Acquire refresh before readers, and recheck source state after acquisition.
     Never serve stale data on contention. Reader pinning lasts through close().
     External HNSW writes remain outside SQLite's read transaction.
+    snapshot_path/ttl override SB_CHROMA_SNAPSHOT/SB_CHROMA_SNAPSHOT_TTL (sb_recalld 의 두 칸).
+    The source connection waits SB_CHROMA_SNAPSHOT_BUSY_TIMEOUT seconds (default 5): claude-mem's
+    chroma-mcp writes the source, and 0.3 s made the copy fail with 'database is locked' (2026-11-30).
     """
     fresh, direct = _snapshot_options.get()
     if not (path / 'chroma.sqlite3').is_file():
@@ -222,19 +227,22 @@ def _vector_snapshot(path: Path) -> Iterator[str]:
         _snapshot_info.set({'reused': False, 'age_s': 0.0, 'path': str(path)})
         yield str(path)
         return
-    snapshot = _path(None, 'SB_CHROMA_SNAPSHOT', sb_config.sb_path('index', 'chroma-snapshot'))
+    snapshot = _path(snapshot_path, 'SB_CHROMA_SNAPSHOT', sb_config.sb_path('index', 'chroma-snapshot'))
     if snapshot == path or path in snapshot.parents or snapshot in path.parents:
         raise ValueError('snapshot and source paths must not overlap')
-    ttl = float(os.environ.get('SB_CHROMA_SNAPSHOT_TTL', '600'))
+    ttl = float(os.environ.get('SB_CHROMA_SNAPSHOT_TTL', '600') if ttl is None else ttl)
     if not math.isfinite(ttl) or ttl < 0:
         raise ValueError('snapshot TTL must be finite and nonnegative')
+    busy = float(os.environ.get('SB_CHROMA_SNAPSHOT_BUSY_TIMEOUT', '5.0'))
+    if not math.isfinite(busy) or busy < 0:
+        raise ValueError('snapshot busy timeout must be finite and nonnegative')
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     with (snapshot.parent / (snapshot.name + '.lock')).open('a') as lock, \
             (snapshot.parent / (snapshot.name + '.readers.lock')).open('a') as readers:
         _flock(lock, sb_lock.LOCK_EX)
         _flock(readers, sb_lock.LOCK_SH)
         meta = _snapshot_metadata(snapshot, path)
-        with closing(_connect(path / 'chroma.sqlite3')) as source:
+        with closing(_connect(path / 'chroma.sqlite3', timeout=busy)) as source:
             source.execute('BEGIN')
             generation = _chroma_generation(source, path)
             if (meta is not None and meta.get('source_generation') == generation
@@ -705,7 +713,11 @@ def _rules_items(scope_id: str) -> Dict[str, Any]:
         return _mode_envelope('rules', scope_id, [], 'error', ['rules_path_outside_dir'])
     if not path.is_file():
         return _mode_envelope('rules', scope_id, [], 'empty', [])
-    text = path.read_bytes()[:20000].decode('utf-8', errors='replace')
+    if os.environ.get('SB_RULES_FIT', '1') == '0':   # 예전 동작: 앞 20000B 바이트 절단
+        text = path.read_bytes()[:20000].decode('utf-8', errors='replace')
+    else:   # 20000B 를 넘으면 블록 중간에서 끊지 않고 출처 블록 단위로 상위만(M3 T6). 이 모드에서만 불러 다른 검색을 늦추지 않는다
+        import sb_rules
+        text = sb_rules.read_rules(path)
     item = {'scope_id': scope_id, 'layer': 'L3', 'item_id': name, 'fact_key': None, 'body': text,
             'evidence_ref': str(path), 'observed_at': None, 'recorded_at': None, 'verification_status': 'document',
             'reason_codes': ['rules_document']}
@@ -745,6 +757,12 @@ def run_mode(args) -> Dict[str, Any]:
 
 
 def main(argv: List[str] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # Windows 파이프는 cp949 — 한글 JSON·표를 UTF-8 로 내보낸다(loops.py 와 같은 방식)
+        try:
+            if stream is not None and hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8')
+        except Exception:  # noqa: BLE001
+            pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('query', nargs='?')
     group = parser.add_mutually_exclusive_group()
