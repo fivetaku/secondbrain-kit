@@ -19,7 +19,9 @@ from sb_memory import build_provenance, content_hash, dedup_key, find_saved_id, 
 
 # 긴 메모리 파일을 나누는 글자 수. 파일 통째 1관측이면 벡터 1개로 뭉쳐 묻히고, Ollama /v1/embeddings 는 2048토큰 뒤를
 # 오류 없이 버린다(2026-11-06 실측). 800자: 긴 문서 질문 30개 3위 안 4→13, 일반 관측 질문 40개 악화 0.
-DEFAULT_CHUNK_CHARS = 800
+# 기본은 끈다(0): 켜면 업그레이드 뒤 첫 동기화에서 긴 파일이 한꺼번에 조각으로 다시 저장돼(기록이 많은 PC에서 파일 481개
+# → 조각 1,807개 추정) 야간 automemory 단계 600초를 넘길 수 있다. 효과·첩 동기화 시간을 잰 뒤 기본값을 정한다. 권장값 800.
+DEFAULT_CHUNK_CHARS = 0
 _BLOCK_START = re.compile(r'(?m)^(?=#{1,4} |\*\*[^\n]{2,80}\*\*\s*$|\*\*[^\n]{2,40}\*\*[:：])|\n\s*\n')
 
 
