@@ -19,21 +19,29 @@ import sb_lock
 
 TOKENIZER_VERSION = 'kiwi-1'
 _kiwi = None
+_kiwi_release = ''
 _loaded = False
 
 
 def _tokenizer() -> str:
-    """Cache Kiwi availability; an unavailable import keeps using bigram-1."""
-    global _kiwi, _loaded
+    """Cache Kiwi availability; an unavailable import keeps using bigram-1.
+
+    The id carries the kiwipiepy release (major.minor): segmentation changes between releases
+    (0.24/0.25 split unknown compounds differently in a short query than in a long body), so an index
+    built by another release must be rebuilt instead of being queried with mismatched tokens.
+    """
+    global _kiwi, _kiwi_release, _loaded
     if not _loaded:
         try:
+            import kiwipiepy
             from kiwipiepy import Kiwi
         except ImportError:
             _kiwi = None
         else:
             _kiwi = Kiwi()
+            _kiwi_release = '.'.join(str(getattr(kiwipiepy, '__version__', '')).split('.')[:2])
         _loaded = True
-    return TOKENIZER_VERSION if _kiwi is not None else 'bigram-1'
+    return '%s+%s' % (TOKENIZER_VERSION, _kiwi_release) if _kiwi is not None else 'bigram-1'
 
 
 def tokenize_ko(text: str) -> List[str]:

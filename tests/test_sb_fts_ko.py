@@ -225,8 +225,20 @@ class KoreanFTSTests(unittest.TestCase):
     def test_bigram_index_rebuilds_when_kiwi_returns(self) -> None:
         self.test_import_failure_uses_bigram_metadata_and_search()
         self.assertEqual(ko.build()['indexed'], 1)
-        self.assertEqual(ko.status()['tokenizer'], ko.TOKENIZER_VERSION)
+        self.assertEqual(ko.status()['tokenizer'], ko._tokenizer())
+        self.assertTrue(ko._tokenizer().startswith(ko.TOKENIZER_VERSION + '+'))
         self.assertEqual([row[0] for row in ko.search_ko('검색', 10)], [1])
+
+    @unittest.skipUnless(KIWI_AVAILABLE, 'kiwipiepy is required for the release-tagged tokenizer id')
+    def test_kiwi_release_change_rebuilds(self) -> None:
+        # kiwipiepy 판마다 분절이 달라(0.25: 짧은 질의와 긴 본문에서 합성어를 다르게 자름) 다른 판이 만든 색인은 다시 만든다
+        self.insert()
+        ko.build()
+        self.assertEqual(ko.build()['indexed'], 0)
+        with patch.object(ko, '_kiwi_release', '9.9'):
+            result = ko.build()
+            self.assertEqual(ko.status()['tokenizer'], ko.TOKENIZER_VERSION + '+9.9')
+        self.assertEqual((result['indexed'], result['skipped']), (1, 0))
 
     def test_source_and_hardlink_cannot_be_opened_as_index(self) -> None:
         self.insert()
