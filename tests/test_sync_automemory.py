@@ -366,12 +366,17 @@ class AutomemorySplitTests(unittest.TestCase):
     def long_entry(self) -> Dict[str, Any]:
         return json.loads(self.state_path.read_text(encoding='utf-8'))[str(self.long)]
 
-    def test_split_is_off_by_default(self) -> None:
-        # 켜면 첫 동기화가 긴 파일을 한꺼번에 다시 저장하므로, 효과를 잰 뒤 켠다
+    def test_split_default_is_800(self) -> None:
+        # 2026-12-03 측정으로 켜는 것을 기본으로 정했다. 0 을 주면 예전처럼 통째 저장한다
+        body = ('## 항목\n' + '가' * 500 + '\n\n') * 4
         with patch.dict(os.environ):
             os.environ.pop('SB_AUTOMEM_CHUNK_CHARS', None)
-            self.assertEqual(automemory.chunk_chars(), 0)
-            self.assertEqual(automemory.split_body(LONG_BODY, automemory.chunk_chars()), [LONG_BODY])
+            self.assertEqual(automemory.chunk_chars(), 800)
+            parts = automemory.split_body(body, automemory.chunk_chars())
+            self.assertGreater(len(parts), 1)
+            self.assertTrue(all(len(p) <= 800 for p in parts))
+            os.environ['SB_AUTOMEM_CHUNK_CHARS'] = '0'
+            self.assertEqual(automemory.split_body(body, automemory.chunk_chars()), [body])
 
     def test_long_file_becomes_numbered_parts(self) -> None:
         self.run_sync(only_project='sample-app')
