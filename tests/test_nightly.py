@@ -181,7 +181,7 @@ class NightlyTests(unittest.TestCase):
             self.assertIn(flag, stages['snapshot'].argv)
         self.assertEqual(stages['consolidate'].argv[1:3], [str(BIN / 'consolidate.py'), 'run'])
         self.assertEqual([stages[n].timeout for n in ('ko-index', 'automemory', 'snapshot',
-                                                      'consolidate')], [900, 600, 600, 7200])
+                                                      'consolidate')], [900, 1800, 600, 7200])
         self.assertNotIn('consolidate', {s.name for s in nightly.build_stages()})
 
     def test_bad_override_returns_2(self) -> None:
