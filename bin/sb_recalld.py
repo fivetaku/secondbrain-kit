@@ -183,6 +183,10 @@ def same_project_share(rows, project, limit, proj_of, k=None, window=None, eligi
 # 주입 여부 판정(gate)은 그대로 키워드 1위 문서로 한다 — DOE로 맞춘 주입률을 바꾸지 않기 위해서다.
 HYBRID = os.environ.get('SB_RECALLD_HYBRID', '1') == '1'
 CANDIDATES = 30            # 결합·재순위 후보 수
+# 키워드 검색(MATCH)에 넣는 단어 상한 — 문서 빈도(df)가 낮은 것부터. 단어 수십 개를 OR 로 묶으면 bm25 가 기록 대부분을 점수 매겨
+# 느려진다(운영 51개 이상 중앙값 3.5초). 509건 격리 실험에서 40개는 MRR 차이 CI −0.009~+0.005, 키워드 검색 중앙값
+# 1.44→0.49초(2026-12-03). 판정(문턱)은 전체 단어로 한다. 0 이면 상한 없음.
+MATCH_TOKENS = int(os.environ.get('SB_RECALLD_MATCH_TOKENS', '40'))
 FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
 VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '86400'))   # 벡터 스냅샷 갱신 간격(초)
@@ -567,7 +571,8 @@ class Engine:
             self._log_timing(query, toks, spent, {}, began, laps, 'none')
             return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False, 'judge_id': None,
                                           'vectors': self._vectors_state(False), 'rerank': False}, 'tokens': []}
-        match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks)
+        keep = set(sorted(toks, key=lambda t: self.df.get(t, 0))[:MATCH_TOKENS]) if 0 < MATCH_TOKENS < len(toks) else set(toks)
+        match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks if t in keep)
         width = max(limit * 2, CANDIDATES) if HYBRID else limit * 2
         with closing(self.ko.open_index(create=False)) as conn:
             rows = self._search(conn, match, self.project_tags(project), width) if project else []

@@ -190,6 +190,26 @@ class EngineHybridTests(unittest.TestCase):
             for p in reversed(patches):
                 p.stop()
 
+    def test_match_keeps_only_the_rarest_tokens_and_gate_uses_all(self) -> None:
+        e, patches = engine(self.LEX, None)
+        e.df, e.n_docs = {'계약': 50, '단가': 5, '거래처': 9}, 100
+        seen = []
+        patches[1] = patch.object(sb_recalld.Engine, '_search',
+                                  side_effect=lambda conn, match, project, n: seen.append(match) or self.LEX)
+        with patch.object(sb_recalld, 'MATCH_TOKENS', 2):
+            d = self.run_recall(e, patches)
+        self.assertEqual(seen[-1], '"단가" OR "거래처"')   # df 낮은 2개, 질의 순서 유지
+        self.assertEqual(d['tokens'], ['계약', '단가', '거래처'])   # 판정·반환은 전체 단어
+        self.assertEqual(d['gate']['matched'], 3)
+
+    def test_match_unchanged_when_tokens_fit_the_cap(self) -> None:
+        e, patches = engine(self.LEX, None)
+        seen = []
+        patches[1] = patch.object(sb_recalld.Engine, '_search',
+                                  side_effect=lambda conn, match, project, n: seen.append(match) or self.LEX)
+        self.run_recall(e, patches)
+        self.assertEqual(seen[-1], '"계약" OR "단가" OR "거래처"')
+
     def test_each_recall_logs_stage_timings_without_query_text(self) -> None:
         import io
         e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11], texts={10: 'a', 11: 'b', 20: 'c'})
