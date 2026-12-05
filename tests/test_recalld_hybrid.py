@@ -350,6 +350,37 @@ class IncrementalSyncTests(unittest.TestCase):
             e._sync_now()
         full.assert_called_once()
 
+    def test_restart_serves_existing_index_while_full_pass_runs_behind(self) -> None:
+        # 키트 갱신으로 Kiwi 판이 바뀐 PC: 기동 재구축이 끝날 때까지 회수가 매번 시간 초과였다(2026-12-05)
+        self.insert((1, '거래처 단가 계약서 회신'))
+        sb_recalld.Engine()   # 색인을 만든다
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_full_pass(*_a, **_k):
+            started.set()
+            release.wait(5)
+            finished.set()
+            return {}
+        with patch('sb_fts_ko.ensure_current', side_effect=slow_full_pass):
+            e = sb_recalld.Engine()   # 전체 검사를 기다리지 않고 돌아온다
+            self.assertTrue(started.wait(2))
+            self.assertFalse(finished.is_set())        # 전체 검사가 끝나기 전에 돌아왔다
+            self.assertEqual(e.df_max_id, 1)            # 기존 색인으로 드문 단어를 판정한다
+            self.assertGreater(e.df['거래처'], 0)
+            with patch('threading.Thread') as extra:
+                e.sync()                                # 요청 경로가 동기화를 하나 더 띄우지 않는다
+            extra.assert_not_called()
+            release.set()
+        self.assertTrue(e.lock.acquire(timeout=5))     # 뒤 전체 검사가 끝난 뒤 정리
+        e.lock.release()
+
+    def test_missing_index_is_built_before_serving(self) -> None:
+        self.insert((1, '거래처 단가 계약서 회신'))
+        with patch('threading.Thread') as background:
+            e = sb_recalld.Engine()
+        background.assert_not_called()
+        self.assertEqual(e.df_max_id, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
