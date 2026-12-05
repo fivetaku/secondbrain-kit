@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -290,11 +291,30 @@ class SkipTests(_Home):
                 self.assertEqual(row['project'], 'alpha')
 
     def test_gate_reason_agrees_with_gate(self):
-        with patch.object(sb_recall, 'SKIP_PREFIXES', ('[auto]',)):
+        with patch.object(sb_recall, 'SKIP_PREFIXES', ('[auto]',)), patch.object(sb_recall, 'FOLLOWUP_CHARS', 30):
             for p in ('짧은 말', '/x', '<y>', 'ok', '진행시켜라', '[auto] 길게 적은 자동화 프롬프트입니다', PROMPT, '   ',
-                      '열두 글자가 넘는 평범한 요청 문장입니다'):
+                      '열두 글자가 넘는 평범한 요청 문장입니다', '응 그렇게 수정해서 탭 추가해줘'):
                 with self.subTest(p=p[:8]):
                     self.assertEqual(sb_recall.gate(p), not sb_recall.gate_skip_reason(p))
+
+    def test_followup_skip_is_off_by_default_and_spares_names_and_history(self):
+        follow = '응 그렇게 수정해서 탭 추가해줘'
+        self.assertTrue(sb_recall.gate(follow))   # 기본 끔(FOLLOWUP_CHARS=0): 지금 동작 그대로
+        with patch.object(sb_recall, 'FOLLOWUP_CHARS', 30):
+            self.assertEqual(sb_recall.gate_skip_reason(follow), 'followup')
+            for keep in ('AM~AP 열 참고해서 고쳐줘', '지난달에 어떻게 됐었지?', '원가율 분모를 어떤 기준으로 잡을지 정리해서 알려줘 전체적으로'):
+                with self.subTest(keep=keep[:6]):
+                    self.assertTrue(sb_recall.gate(keep))
+
+    def test_followup_bad_value_does_not_break_hook_import(self):
+        hook = Path(sb_recall.__file__)
+        for bad in ('abc', '30자', '-5', '', '²'):
+            with self.subTest(bad=bad):
+                env = dict(os.environ, SB_RECALL_FOLLOWUP_CHARS=bad)
+                code = 'import sys; sys.path[:0]=[%r, %r]; import sb_recall; print(sb_recall.FOLLOWUP_CHARS)' % (
+                    str(hook.parent), str(hook.parent.parent / 'bin'))
+                out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, '0'), out.stderr[-300:])
 
     def test_automation_row_keeps_fields_and_adds_skip(self):
         ctx, row = self.skip_of(cwd='/private/tmp/run-1')

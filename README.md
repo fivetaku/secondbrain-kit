@@ -190,6 +190,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_BACKEND` | `recalld` | `worker`면 상주 서버 대신 claude-mem 워커 의미 검색(관련도 문턱 없음) |
 | `SB_RECALL_TRACE` | `1` | `0`이면 단계별 계측(`logs/recall.jsonl`의 `trace`·`skip`·`recalld`·`backend`와 건너뜀 줄, `logs/injection.jsonl`의 층별 필드)을 남기지 않는다. 주입 동작은 어느 쪽이든 같다 |
 | `SB_RECALL_SKIP_PREFIXES` | 없음 | 회수를 건너뛸 프롬프트 접두어, 쉼표로 구분(자동화 루프 등) |
+| `SB_RECALL_FOLLOWUP_CHARS` | `0` | 이 글자 수 미만이고 영문·숫자가 없고 이력 질문도 아닌 짧은 후속 지시("응 그렇게 수정해줘" 등)는 회수하지 않는다(`skip`=`followup`). `0`이면 끔. 한 PC 기록 재생에서 `30`이 불필요 주입을 줄이고 1순위 적중은 거의 그대로였다 — 켜기 전에 `logs/recall.jsonl`의 `skip` 분포로 확인한다 |
 | `SB_RECALL_AUTO_TITLE`, `SB_RECALL_AUTO_PROMPT` | `daily brief`·`데일리 브리핑` 류 / `브리핑`·`brief`·`데일리`·`daily` | 정규식. 정기 자동 실행(아침 브리핑 등) 관측의 제목 패턴 / 그 주제를 묻는 프롬프트 패턴. 그 주제를 물을 때만 회수 목록에 넣는다 |
 | `SB_RECALLD_TIMEOUT` | `5` | 프롬프트별 회수가 상주 서버 응답을 기다리는 초. 느린 PC에서 회수가 자주 빈손이면 올린다(훅 제한 30초). 0 이하나 숫자가 아니면 5 |
 | `SB_RECALL_ORDER` | `date` | 회수 주입 순서. `date`는 같은 프로젝트 먼저, 그 안에서 날짜 최신순. `relevance`는 회수 서버의 관련도 순서를 지키고 같은 프로젝트만 앞으로(실험, 측정 뒤 기본값 결정) |

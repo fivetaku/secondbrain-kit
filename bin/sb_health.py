@@ -21,6 +21,7 @@
   capture     최근 12시간 발화 수 대비 새 관측 수 — 발화는 들어오는데 관측이 거의 안 생기면 기록이 멈춘 것
   observer    관찰기(관측 생성 LLM) 연속 실패 수 (~/.claude-mem/observer-health.json)
   capture-marker  claude-mem 이 남긴 캡처 중단 표식(CAPTURE_BROKEN) 뒤로 새 관측이 없는지
+  reranker    회수 서버 재순위기 적재 실패(패키지·모델 없음) — 회수는 돌지만 무관한 기록이 앞에 온다
   capture·observer·capture-marker 가 걸리면 경고 줄이 '🚨 기록이 쌓이지 않음'으로 앞에 선다(판 경고 등에 묻히지 않게).
 
 결과는 SB_HOME/logs/health.json 에 남는다. 세션 시작 훅(session_context.py)이 경고 줄을 브리핑에 붙이고,
@@ -542,6 +543,27 @@ def check_recall(db) -> Dict[str, Any]:
             'fix': None if ok else 'ko'}
 
 
+def check_reranker() -> Dict[str, Any]:
+    """회수 서버 재순위기가 적재에 실패했는가(패키지·모델 없음 포함). 서버가 꺼져 있거나 아직 적재 중이면 판정하지 않는다.
+    재순위가 꺼지면 회수는 돌지만 무관한 기록이 앞에 오는 일이 늘어난다(2026-12-05 한 PC 재생: 주입 항목 중
+    관련 비율 0.33→0.46). SB_RECALLD_RERANK=0 으로 일부러 끈 PC 는 점검하지 않는다."""
+    if os.environ.get('SB_RECALLD_RERANK', '1') == '0' or os.environ.get('SB_RECALLD_HYBRID', '1') == '0':
+        return {'ok': True, 'skipped': 'rerank off by setting'}
+    try:
+        import sb_recalld
+        if not sb_recalld.is_up():
+            return {'ok': True, 'skipped': 'recalld down'}
+        with urllib.request.urlopen(sb_recalld.base_url() + '/health', timeout=3) as r:
+            h = json.loads(r.read().decode('utf-8'))
+    except Exception as e:  # noqa: BLE001
+        return {'ok': True, 'skipped': 'health unavailable: {}'.format(type(e).__name__)}
+    if h.get('reranker') or not h.get('reranker_error'):
+        return {'ok': True}
+    return {'ok': False, 'error': str(h['reranker_error'])[:200],
+            'msg': '회수 재순위기 꺼짐(무관한 기록이 앞에 옴) — venv 에 sentence-transformers, 로컬 캐시에 {} 모델이 필요'.format(
+                sb_recalld.RERANK_MODEL)}
+
+
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
@@ -700,6 +722,8 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
     out['chroma-pending'] = check_chroma_pending()
     out['chroma-log'] = check_chroma_log()
     out['chroma-owner'] = check_chroma_owner()
+    if services:
+        out['reranker'] = check_reranker()
     out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]
     out['ok'] = not problems

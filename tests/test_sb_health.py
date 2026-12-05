@@ -479,6 +479,31 @@ class RecallSelfTestTests(unittest.TestCase):
         self.assertFalse(r['ok'])
         self.assertEqual(r['fix'], 'recalld')
 
+    def test_reranker_load_failure_is_reported(self) -> None:
+        import io
+        import sb_recalld
+
+        def health(body):
+            return io.BytesIO(json.dumps(body).encode('utf-8'))
+
+        with patch.dict(os.environ, {'SB_RECALLD_RERANK': '1', 'SB_RECALLD_HYBRID': '1'}), \
+                patch.object(sb_recalld, 'is_up', return_value=True):
+            with patch.object(sb_health.urllib.request, 'urlopen',
+                              return_value=health({'reranker': False, 'reranker_error': 'No module named sentence_transformers'})):
+                bad = sb_health.check_reranker()
+            with patch.object(sb_health.urllib.request, 'urlopen', return_value=health({'reranker': False, 'reranker_error': None})):
+                loading = sb_health.check_reranker()
+            with patch.object(sb_health.urllib.request, 'urlopen', return_value=health({'reranker': True, 'reranker_error': None})):
+                good = sb_health.check_reranker()
+        self.assertFalse(bad['ok'])
+        self.assertIn('재순위기', bad['msg'])
+        self.assertTrue(loading['ok'])   # 적재 중은 판정하지 않는다
+        self.assertTrue(good['ok'])
+        with patch.dict(os.environ, {'SB_RECALLD_RERANK': '0'}):
+            self.assertEqual(sb_health.check_reranker().get('skipped'), 'rerank off by setting')
+        with patch.object(sb_recalld, 'is_up', return_value=False):
+            self.assertTrue(sb_health.check_reranker()['ok'])
+
     def test_usage_counts_recent_events_only(self) -> None:
         with tempfile.TemporaryDirectory() as home:
             logs = Path(home) / 'logs'

@@ -213,6 +213,8 @@ def gate_skip_reason(prompt: str) -> str:
         return "short"
     if SKIP_PREFIXES and p.startswith(SKIP_PREFIXES):
         return "skip_prefix"
+    if is_followup(p):
+        return "followup"
     return ""
 
 
@@ -323,7 +325,24 @@ def gate(prompt: str) -> bool:
         return False
     if SKIP_PREFIXES and p.startswith(SKIP_PREFIXES):
         return False
+    if is_followup(p):
+        return False
     return True
+
+
+# 짧은 후속 지시("응 그렇게 수정해줘", "탭 추가해서 정리해") — 하던 일의 다음 단계라 과거 기록이 필요 없다.
+# 이 길이 미만이고, 영문·숫자(파일·시트·열 이름 등)가 없고, 이력 질문도 아니면 회수하지 않는다. 기본 0(끔).
+# 근거(2026-12-05, 한 PC 자동 주입 160건 재생·블라인드 판정, 30자): 시험 집합 80건에서 불필요 주입 14→8,
+# 1순위 무관 16→14, 기록이 필요한 질문의 1순위 적중 19→18. 미리 정한 합격선(잡음 -30%)에 1건 모자라
+# 기본은 끈다. 다른 PC는 재지 않았다.
+_FOLLOWUP_ENV = os.environ.get("SB_RECALL_FOLLOWUP_CHARS", "0").strip()
+FOLLOWUP_CHARS = int(_FOLLOWUP_ENV) if _FOLLOWUP_ENV.isdecimal() else 0   # 숫자가 아니면 끈다(훅은 어떤 값에도 죽지 않는다)
+_LATIN_OR_DIGIT = re.compile(r"[A-Za-z0-9]")
+
+
+def is_followup(p: str) -> bool:
+    return (0 < len(p) < FOLLOWUP_CHARS and not _LATIN_OR_DIGIT.search(p)
+            and not is_history_question(p))
 
 
 # ── 자동화 프롬프트 판정(M3-T3, 2026-11-16) ─────────────────────────────────────────
