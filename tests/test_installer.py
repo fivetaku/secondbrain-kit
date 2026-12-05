@@ -761,5 +761,48 @@ class AppServerTimeoutTest(unittest.TestCase):
                 srv.close()
 
 
+class StopGateCommandTest(unittest.TestCase):
+    """Stop 훅은 과거 맥락 표식(.needs)이 있을 때만 파이썬을 띄운다(표식 없으면 셸 내장 명령만)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.gate_dir = Path(self.tmp.name) / 'logs' / 'recall-gate'
+        self.gate_dir.mkdir(parents=True)
+
+    def cmd(self) -> str:
+        with mock.patch.object(inst, 'SB_HOME', Path(self.tmp.name)), \
+                mock.patch.object(inst, 'py_cmd', return_value='echo RAN'):
+            return inst.stop_gate_cmd()
+
+    def run_cmd(self, **env) -> str:
+        base = {k: v for k, v in os.environ.items() if k not in ('SB_RECALL_GATE_DIR', 'SB_STOP_GATE')}
+        r = subprocess.run(['sh', '-c', self.cmd()], env={**base, **env}, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0)
+        return r.stdout.strip()
+
+    def test_registered_command_still_names_the_gate_script(self):
+        c = inst.stop_gate_cmd()
+        self.assertIn('hooks/recall_gate.py', c)
+        self.assertIn('*.needs', c)
+        self.assertTrue(inst._is_ours(c))
+
+    @unittest.skipUnless(shutil.which('sh'), 'sh 없음')
+    def test_no_marker_skips_python(self):
+        self.assertEqual(self.run_cmd(), '')
+
+    @unittest.skipUnless(shutil.which('sh'), 'sh 없음')
+    def test_marker_runs_gate(self):
+        (self.gate_dir / ('a' * 64 + '.needs')).touch()
+        self.assertEqual(self.run_cmd(), 'RAN')
+
+    @unittest.skipUnless(shutil.which('sh'), 'sh 없음')
+    def test_gate_off_and_custom_dir(self):
+        (self.gate_dir / ('a' * 64 + '.needs')).touch()
+        self.assertEqual(self.run_cmd(SB_STOP_GATE='0'), '')
+        (self.gate_dir / ('a' * 64 + '.needs')).unlink()
+        self.assertEqual(self.run_cmd(SB_RECALL_GATE_DIR='/elsewhere'), 'RAN')   # 폴더를 바꿨으면 판정을 파이썬에 맡긴다
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -18,6 +18,10 @@
   chroma-pending  워커가 Chroma 에 아직 못 넣은 대기분(chroma-sync-state.json pending 합계)
   chroma-log      워커 로그의 최근 6시간 Chroma 장애 줄(차단기 열림·prewarm 실패·조회 실패·추가 실패·Ollama 연결 실패)
   decisions   상태층 마지막 채택 이후 쌓인 [결정] 저장 수
+  capture     최근 12시간 발화 수 대비 새 관측 수 — 발화는 들어오는데 관측이 거의 안 생기면 기록이 멈춘 것
+  observer    관찰기(관측 생성 LLM) 연속 실패 수 (~/.claude-mem/observer-health.json)
+  capture-marker  claude-mem 이 남긴 캡처 중단 표식(CAPTURE_BROKEN) 뒤로 새 관측이 없는지
+  capture·observer·capture-marker 가 걸리면 경고 줄이 '🚨 기록이 쌓이지 않음'으로 앞에 선다(판 경고 등에 묻히지 않게).
 
 결과는 SB_HOME/logs/health.json 에 남는다. 세션 시작 훅(session_context.py)이 경고 줄을 브리핑에 붙이고,
 고칠 수 있는 문제가 있으면 백그라운드로 `--fix` 를 띄운다. 끄기: SB_HEALTH=0 / 자동 복구만 끄기: SB_HEALTH_AUTOFIX=0.
@@ -50,6 +54,13 @@ DECISION_WARN = int(os.environ.get('SB_HEALTH_DECISION_WARN', '3'))
 PENDING_WARN = int(os.environ.get('SB_HEALTH_PENDING_WARN', '200'))
 CHROMA_LOG_WARN = int(os.environ.get('SB_HEALTH_CHROMA_LOG_WARN', '20'))
 CHROMA_LOG_HOURS = 6
+# 캡처 정지 판정(2026-12 윈도우 실가동 DB 백테스트: 활동이 있던 12시간 창 757개 중 요청 한도로 관측이 끊긴 창만 걸림,
+# 평소 발화당 관측 중앙값 4.9건)
+CAPTURE_HOURS = int(os.environ.get('SB_HEALTH_CAPTURE_HOURS', '12'))
+CAPTURE_MIN_PROMPTS = int(os.environ.get('SB_HEALTH_CAPTURE_MIN_PROMPTS', '8'))
+CAPTURE_MIN_RATIO = float(os.environ.get('SB_HEALTH_CAPTURE_MIN_RATIO', '0.5'))
+OBSERVER_FAIL_WARN = int(os.environ.get('SB_HEALTH_OBSERVER_FAILS', '3'))
+CAPTURE_KEYS = ('capture', 'observer', 'capture-marker')
 # 워커 로그 줄 형식: [YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] [TAG   ] … — chroma·워커 태그의 경고·오류 줄만 센다.
 # 훅 줄([HOOK  ])에는 실행한 명령 문자열이 그대로 찍혀, 명령에 아래 문구가 들어 있으면 오탐이 난다.
 CHROMA_LOG_TAG = re.compile(r'^\[[^\]]+\] \[(?:WARN |ERROR)\] \[(?:CHROMA_MCP|CHROMA_SYNC|WORKER)\s*\]')
@@ -293,6 +304,57 @@ def ensure_proxy(url: str, wait: float = 20.0) -> bool:
 
 def _max_obs(db) -> int:
     return db.execute('SELECT COALESCE(MAX(id),0) FROM observations').fetchone()[0]
+
+
+def check_capture(db, now_ms: Optional[int] = None) -> Dict[str, Any]:
+    """발화는 계속 들어오는데 관측이 거의 안 생기는가. 워커는 살아 있고 관찰기 LLM 만 막혔을 때(요청 한도 등) 다른 점검은 모두 정상이라
+    이 비율로만 보인다. 발화가 적은 창은 판정하지 않는다(새 설치·쉬는 날)."""
+    until = now_ms if now_ms is not None else int(time.time() * 1000)
+    since = until - CAPTURE_HOURS * 3600 * 1000
+    try:
+        prompts = db.execute('SELECT COUNT(*) FROM user_prompts WHERE created_at_epoch BETWEEN ? AND ?',
+                             (since, until)).fetchone()[0]
+        obs = db.execute('SELECT COUNT(*) FROM observations WHERE created_at_epoch BETWEEN ? AND ?',
+                         (since, until)).fetchone()[0]
+    except sqlite3.Error:
+        return {'ok': True, 'skipped': 'schema'}
+    ok = prompts < CAPTURE_MIN_PROMPTS or obs >= CAPTURE_MIN_RATIO * prompts
+    return {'ok': ok, 'prompts': prompts, 'observations': obs, 'hours': CAPTURE_HOURS, 'fix': None,
+            'msg': '' if ok else '최근 {}시간 발화 {}건에 새 기록 {}건 — 관측이 만들어지지 않음(관찰기·워커 확인)'.format(
+                CAPTURE_HOURS, prompts, obs)}
+
+
+def check_observer() -> Dict[str, Any]:
+    """관찰기(관측을 만드는 LLM 호출)가 연속으로 실패하는가 — claude-mem 이 남기는 observer-health.json."""
+    try:
+        h = json.loads((sb_config.claude_mem_dir() / 'observer-health.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'ok': True, 'skipped': 'no file'}
+    fails = h.get('consecutiveFailures') if isinstance(h, dict) else None
+    if not isinstance(fails, int) or fails < OBSERVER_FAIL_WARN:
+        return {'ok': True, 'failures': fails or 0}
+    kind = h.get('lastErrorKind') or 'error'
+    return {'ok': False, 'failures': fails, 'kind': kind, 'fix': None,
+            'msg': '관찰기 연속 실패 {}회({}) — 새 기록이 만들어지지 않음'.format(fails, kind)}
+
+
+def check_capture_marker(db) -> Dict[str, Any]:
+    """claude-mem 이 워커를 못 띄우면 CAPTURE_BROKEN 표식을 남긴다. 그 뒤로 새 관측이 있으면 회복된 낡은 표식이라
+    경고하지 않는다(표식 파일은 claude-mem 것이라 지우지 않는다)."""
+    marker = sb_config.claude_mem_dir() / 'CAPTURE_BROKEN'
+    try:
+        since_ms = int(marker.stat().st_mtime * 1000)
+    except OSError:
+        return {'ok': True}
+    try:
+        newer = db.execute('SELECT COUNT(*) FROM observations WHERE created_at_epoch > ?', (since_ms,)).fetchone()[0]
+    except sqlite3.Error:
+        return {'ok': True, 'skipped': 'schema'}
+    when = datetime.fromtimestamp(since_ms / 1000).strftime('%m-%d %H:%M')
+    if newer:
+        return {'ok': True, 'stale': True, 'since': when}
+    return {'ok': False, 'since': when, 'fix': None,
+            'msg': 'claude-mem 캡처 중단 표식({}) 뒤로 새 기록 없음 — 워커 기동 실패'.format(when)}
 
 
 def check_nightly() -> Dict[str, Any]:
@@ -627,10 +689,13 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
             out['vector'] = check_vector(ids)
             out['ko-index'] = check_ko(_max_obs(db))
             out['decisions'] = check_decisions(db)
+            out['capture'] = check_capture(db)
+            out['capture-marker'] = check_capture_marker(db)
             if recall:
                 out['recall'] = check_recall(db)
     except sqlite3.Error as e:
         out['db'] = {'ok': False, 'msg': 'claude-mem DB 읽기 실패: {}'.format(e)[:120]}
+    out['observer'] = check_observer()
     out['spool'] = check_spool(prev)
     out['chroma-pending'] = check_chroma_pending()
     out['chroma-log'] = check_chroma_log()
@@ -728,7 +793,13 @@ def write(result: Dict[str, Any]) -> None:
 
 
 def warning_line(result: Dict[str, Any]) -> str:
-    msgs = [v['msg'] for k, v in result.items() if isinstance(v, dict) and v.get('ok') is False and v.get('msg')]
+    failing = [(k, v['msg']) for k, v in result.items() if isinstance(v, dict) and v.get('ok') is False and v.get('msg')]
+    severe = [m for k, m in failing if k in CAPTURE_KEYS]
+    if severe:   # 기록 자체가 안 쌓이는 문제는 판 경고 같은 다른 줄에 묻히지 않게 따로 앞에 세운다
+        rest = [m for k, m in failing if k not in CAPTURE_KEYS]
+        return ('🚨 기록이 쌓이지 않음: ' + ' · '.join(severe)
+                + (' (그 밖에: ' + ' · '.join(rest) + ')' if rest else '') + ' — 상세 `sb health`')
+    msgs = [m for _, m in failing]
     return ('⚠ 기록층 점검: ' + ' · '.join(msgs) + ' — 상세 `sb health`') if msgs else ''
 
 

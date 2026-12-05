@@ -254,10 +254,13 @@ def chroma_uvx_args(settings=None):
     """(설치된 워커와 같은 요구 + pydantic 고정을 담은 uvx 인자, 워커 인자 읽기 성공 여부).
     끝은 '--from chroma-mcp==<버전>' 이다 — uvx 명령 앞부분으로 쓰거나 [:-2]+[-1] 로 uv tool install 인자로 바꾼다."""
     withs, ver, ok = sb_claude_mem.worker_chroma_spec()
-    py = sb_claude_mem.python_version(settings if settings is not None else read_json(CM_DIR / 'settings.json'))
-    args = ['--python', py]
+    settings = settings if settings is not None else read_json(CM_DIR / 'settings.json')
+    args = ['--python', sb_claude_mem.python_version(settings)]
     for w in sb_claude_mem.tool_requirements(withs):
         args += ['--with', w]
+    excl = sb_claude_mem.worker_exclude_newer(settings=settings)   # 17.x 워커는 해석 시점도 고정한다
+    if excl:
+        args += ['--exclude-newer', excl]
     return args + ['--from', 'chroma-mcp==%s' % ver], ok
 
 
@@ -632,6 +635,17 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
 HOOK_TIMEOUT = 30
 
 
+def stop_gate_cmd() -> str:
+    """Stop 은 응답이 끝날 때마다 돈다. 게이트가 판정할 일은 과거 맥락 질문 표식(<세션>.needs, sb_recall 이 남김)이 있을 때뿐인데,
+    파이썬을 띄우는 데만 수 초가 걸리는 PC 가 있다(윈도우 실측: Stop 2,222회 누적 1.8시간, 5초 초과 325회 — 판정 대상은 그중 수십 회).
+    그래서 셸 내장 명령만으로 표식을 보고, 표식이 있거나 게이트 폴더를 환경변수로 바꿨을 때만 파이썬을 띄운다.
+    Claude Code 는 훅을 sh/bash(윈도우는 Git Bash)로 돌리므로 for·[·exec 는 모두 내장이다 — 프로세스를 더 띄우지 않는다."""
+    gate = py_cmd('hooks/recall_gate.py')
+    needs = posix(SB_HOME / 'logs' / 'recall-gate')   # recall_gate.py 의 기본 폴더와 같다
+    return ('[ "$SB_STOP_GATE" = 0 ] && exit 0; [ -n "$SB_RECALL_GATE_DIR" ] && exec %s; '
+            'for f in "%s"/*.needs; do [ -e "$f" ] && exec %s; done; exit 0' % (gate, needs, gate))
+
+
 def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
@@ -649,7 +663,7 @@ def claude_hooks(args) -> None:
     gate = py_cmd('hooks/recall_gate.py')
     _add(hooks, 'PreToolUse', 'AskUserQuestion', gate, 5)
     # 회상 여부는 대화기록(transcript)으로 판정 — 도구 호출마다 뜨던 PostToolUse·Edit 훅은 등록하지 않는다
-    _add(hooks, 'Stop', None, gate, 5)            # 과거 맥락 질문에 회상 없이 끝내면 1회 되돌림
+    _add(hooks, 'Stop', None, stop_gate_cmd(), 5)  # 과거 맥락 질문에 회상 없이 끝내면 1회 되돌림(표식 있을 때만 파이썬)
     _add(hooks, 'SubagentStart', None, gate, 5)   # 서브에이전트에 기록층 사용법 주입
     cur['hooks'] = hooks
     env = cur.setdefault('env', {})

@@ -53,6 +53,64 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(line.startswith('⚠ 기록층 점검: '))
         self.assertIn('Ollama 꺼짐 · 벡터 미반영 9건', line)
 
+    def test_capture_failures_lead_the_warning(self) -> None:
+        # 기록이 아예 안 쌓이는 문제는 판 경고 같은 다른 줄에 묻히지 않게 따로 앞세운다
+        line = sb_health.warning_line({'claude-mem-version': {'ok': False, 'msg': '판 범위 밖'},
+                                       'capture': {'ok': False, 'msg': '새 기록 1건'}})
+        self.assertTrue(line.startswith('🚨 기록이 쌓이지 않음: 새 기록 1건'))
+        self.assertIn('그 밖에: 판 범위 밖', line)
+
+    @staticmethod
+    def capture_db(prompts_ms, obs_ms):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE user_prompts (created_at_epoch INTEGER)')
+        db.execute('CREATE TABLE observations (created_at_epoch INTEGER)')
+        db.executemany('INSERT INTO user_prompts VALUES (?)', [(t,) for t in prompts_ms])
+        db.executemany('INSERT INTO observations VALUES (?)', [(t,) for t in obs_ms])
+        return db
+
+    def test_capture_ratio(self) -> None:
+        now = 1_800_000_000_000
+        recent = [now - i * 60_000 for i in range(10)]
+        old = [now - 13 * 3600_000] * 50
+        # 발화 10건에 관측 2건(예전 관측은 창 밖) → 멈춤
+        r = sb_health.check_capture(self.capture_db(recent, recent[:2] + old), now_ms=now)
+        self.assertFalse(r['ok'])
+        self.assertIn('발화 10건에 새 기록 2건', r['msg'])
+        self.assertTrue(sb_health.check_capture(self.capture_db(recent, recent * 3), now_ms=now)['ok'])
+        self.assertTrue(sb_health.check_capture(self.capture_db(recent[:5], []), now_ms=now)['ok'])   # 발화가 적으면 판정 안 함
+        import sqlite3
+        self.assertTrue(sb_health.check_capture(sqlite3.connect(':memory:'), now_ms=now)['ok'])   # 표 없음
+
+    def test_observer_failures(self) -> None:
+        cm = self.home / 'cm'
+        cm.mkdir()
+        with patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(cm)}):
+            self.assertTrue(sb_health.check_observer()['ok'])   # 파일 없음
+            (cm / 'observer-health.json').write_text(json.dumps(
+                {'consecutiveFailures': 5, 'lastErrorKind': 'rate_limit'}), encoding='utf-8')
+            r = sb_health.check_observer()
+            self.assertFalse(r['ok'])
+            self.assertIn('연속 실패 5회(rate_limit)', r['msg'])
+            (cm / 'observer-health.json').write_text(json.dumps({'consecutiveFailures': 0}), encoding='utf-8')
+            self.assertTrue(sb_health.check_observer()['ok'])
+
+    def test_capture_marker_stale_or_active(self) -> None:
+        cm = self.home / 'cm'
+        cm.mkdir()
+        marker = cm / 'CAPTURE_BROKEN'
+        marker.write_text('worker could not be launched', encoding='utf-8')
+        ms = int(marker.stat().st_mtime * 1000)
+        with patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(cm)}):
+            r = sb_health.check_capture_marker(self.capture_db([], [ms - 1000]))
+            self.assertFalse(r['ok'])   # 표식 뒤로 새 관측 없음
+            r = sb_health.check_capture_marker(self.capture_db([], [ms + 1000]))
+            self.assertTrue(r['ok'])
+            self.assertTrue(r['stale'])
+            marker.unlink()
+            self.assertEqual(sb_health.check_capture_marker(self.capture_db([], [])), {'ok': True})
+
     def test_spool_reports_only_new_expirations(self) -> None:
         cm = self.home / 'cm'
         (cm / 'state' / 'hook-spool' / 'expired').mkdir(parents=True)
@@ -170,8 +228,12 @@ class HealthTests(unittest.TestCase):
             sc._quiet_seen_version(r, {})
             return sb_health.warning_line(r)
 
-        with patch.dict(os.environ, {'CLAUDE_MEM_INTERNAL': '1'}):   # 사람이 보지 않는 세션은 본 것으로 치지 않는다
-            self.assertIn('17.0.2', session('17.0.2'))
+        # 사람이 보지 않는 세션(관찰기·예약 실행 claude -p)에는 판 경고를 넣지 않고, 본 것으로 치지도 않는다
+        for env in ({'CLAUDE_MEM_INTERNAL': '1'}, {'CLAUDE_CODE_ENTRYPOINT': 'sdk-cli'}):
+            with patch.dict(os.environ, env):
+                line = session('17.0.2')
+            self.assertNotIn('17.0.2', line)
+            self.assertIn('야간 배치 실패', line)
         with patch.dict(os.environ):
             for key in ('CLAUDE_MEM_INTERNAL', 'SB_RECALL', 'CLAUDE_CODE_ENTRYPOINT'):
                 os.environ.pop(key, None)

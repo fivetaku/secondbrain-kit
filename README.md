@@ -61,7 +61,7 @@ irm https://raw.githubusercontent.com/fivetaku/secondbrain-kit/main/bootstrap.ps
 2. `npx claude-mem@<권장판> install`(권장판은 `bin/sb_claude_mem.py`의 `RECOMMENDED`, `SBKIT_CLAUDE_MEM_VERSION`으로 바꿀 수 있다) — Claude Code 플러그인 등록, bun/uv 설치. 이어서 chroma-mcp 고정 도구 설치(설치된 워커의 인자 + `pydantic<2.14`로 `uv tool install`, 기준값은 `bin/sb_claude_mem.py`) — 2026-10-12에 uvx가 pydantic 2.14를 받아 오자 chroma-mcp 0.2.6이 시작하자마자 ImportError로 죽고 벡터 동기화가 4시간 넘게 멈췄다. claude-mem 워커는 자기 인자로 chroma-mcp를 띄우지만, 조건에 맞는 설치 도구가 있으면 uvx가 그것을 다시 쓰므로 고정이 워커에도 걸린다([docs/embedding.md](docs/embedding.md#chroma-mcp-버전-고정))
 3. BGE-m3-ko GGUF를 받아 Ollama `bge-m3-ko` 생성(실패 시 `bge-m3`), Chroma 컬렉션을 한국어 임베딩으로 선생성, `~/.chroma_env`
 4. claude-mem 설정(한국어 관측 모드, 주입량) — 이미 있는 값은 건드리지 않음
-5. Claude Code 훅 6종 (`~/.claude/settings.json`, 기존 훅은 보존): SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure(오류 시점 회수)는 Claude Code 2.1.119 이상에서만 걸고, 그보다 낮으면 5종이다 — 2.1.101 이전 버전은 모르는 이벤트가 하나라도 있으면 settings.json 전체를 무시하기 때문이다. 같은 역할의 사용자 훅이 이미 있으면 그 이벤트는 건너뛴다
+5. Claude Code 훅 6종 (`~/.claude/settings.json`, 기존 훅은 보존): SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure(오류 시점 회수)는 Claude Code 2.1.119 이상에서만 걸고, 그보다 낮으면 5종이다 — 2.1.101 이전 버전은 모르는 이벤트가 하나라도 있으면 settings.json 전체를 무시하기 때문이다. Stop 훅은 과거 맥락 질문 표식(`$SB_HOME/logs/recall-gate/*.needs`)이 있을 때만 파이썬을 띄우는 셸 명령이다(응답마다 도는 훅이라 파이썬 기동이 느린 PC에서 지연이 쌓였다). 윈도우에서는 다른 키트 훅과 같이 Claude Code가 훅을 Git Bash로 돌리는 것을 전제로 한다. 같은 역할의 사용자 훅이 이미 있으면 그 이벤트는 건너뛴다
 6. Codex: claude-mem 플러그인(검색 MCP·스킬) 설치, 플러그인 훅은 끄고 키트의 캡처 훅으로 대체(`codex exec` 자동화 제외), **훅 신뢰 등록**까지 자동. 키트 훅은 SessionStart(브리핑)·UserPromptSubmit(회수)이고, 오류 시점 회수·회상 게이트는 Claude 전용이다
 7. 규칙 블록 삽입, `sb` 명령 설치, 스케줄 등록(한국어 색인 매시, 야간 정리 05:07)
 
@@ -130,8 +130,11 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 | 워커 로그의 Chroma 장애 줄(최근 6시간 20건 이상) | 벡터 동기화가 계속 실패하고 있다. 이미 끝난 장애가 이틀 내내 경고로 뜨지 않게 최근 6시간만 본다 |
 | 회수 자가 시험(최근 기록을 제목으로 회수해 되돌아오는지. 회수 서버가 꺼져 있으면 `--fix`가 띄운다) | 프롬프트별 회수 주입이 빈손이 된다 |
 | 상태층에 안 올라간 `[…·결정]` 저장 수 | 다음 세션이 같은 질문을 반복한다 |
+| 최근 12시간 발화 수 대비 새 관측 수(발화 8건 이상인데 관측이 그 절반 미만) | 워커는 살아 있어도 관찰기가 막혀(요청 한도 등) 새 기록이 안 쌓인다 |
+| 관찰기 연속 실패(`~/.claude-mem/observer-health.json`, 3회 이상) | 같은 이유로 새 기록이 안 쌓인다 |
+| claude-mem 캡처 중단 표식(`~/.claude-mem/CAPTURE_BROKEN`) 뒤로 새 관측 없음 | 워커를 못 띄워 기록이 멈췄다. 표식 뒤에 관측이 있으면 회복된 것이라 경고하지 않는다 |
 
-- 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고, 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
+- 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고(위 마지막 세 점검이 걸리면 `🚨 기록이 쌓이지 않음: …`으로 바뀌고 다른 경고는 괄호 안 뒤로 간다), 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
 - `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
@@ -213,6 +216,8 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_WORKER_AUTOSTART`, `SB_OLLAMA_AUTOSTART`, `SB_PROXY_AUTOSTART` | `1` | `0`이면 복구 때 그 서비스(claude-mem 워커·Ollama·관찰기 프록시)를 띄우지 않는다 |
 | `SB_HEALTH_PENDING_WARN` | `200` | Chroma 대기분 경고 문턱(건) |
 | `SB_HEALTH_CHROMA_LOG_WARN` | `20` | 최근 6시간 Chroma 장애 로그 경고 문턱(줄) |
+| `SB_HEALTH_CAPTURE_HOURS`, `SB_HEALTH_CAPTURE_MIN_PROMPTS`, `SB_HEALTH_CAPTURE_MIN_RATIO` | `12`, `8`, `0.5` | 기록 정지 판정: 최근 N시간 발화가 문턱 이상인데 새 관측이 발화의 비율 미만이면 경고 |
+| `SB_HEALTH_OBSERVER_FAILS` | `3` | 관찰기 연속 실패 경고 문턱(회) |
 | `SB_HEALTH_VECTOR_WARN`, `SB_HEALTH_KO_WARN`, `SB_HEALTH_DECISION_WARN` | `30`, `50`, `3` | 벡터 미반영·한국어 색인 지연·상태층 미등록 결정 저장의 경고 문턱(건) |
 | **야간 배치·LLM** | | |
 | `SB_NIGHTLY_PII` | 켜짐 | `0`이면 마스킹 모듈이 있어도 야간 실명 정리 단계를 끈다 |
@@ -261,4 +266,4 @@ codex plugin remove claude-mem@claude-mem-local
 
 - macOS: 전체 테스트 423개 통과(스킵 4, 2026-10-30), 격리 홈에서 실제 설치·재설치(멱등)·제거·doctor 확인, 실제 Codex 세션 캡처와 exec 제외 확인.
 - Windows: 코드 경로(잠금·프로세스 종료·경로·스케줄러·Codex `commandWindows`)는 작성했지만 **실기기 미검증**. 처음 설치하는 Windows에서는 `--doctor` 결과를 꼭 확인할 것. Windows에서 Chroma 잠금 충돌(`already owned by PID`)이 보이면 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md). 사용자 폴더 이름에 공백이 있으면 Codex는 2026-07 이후 버전(0.15x)이어야 훅이 돈다.
-- claude-mem 15.18.3·17.0.2: 키트의 DB 읽기 경로만 확인했다(캡처·벡터 동기화 미확인). 캡처까지 확인한 범위는 13.24.23~13.34.2. 자세한 내용은 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md)의 '15.x 확인 범위'.
+- claude-mem 15.18.3·17.0.2·17.2.2: 키트의 DB 읽기 경로만 확인했다(캡처·벡터 동기화 미확인). 캡처까지 확인한 범위는 13.24.23~13.34.2. 자세한 내용은 [docs/windows-chroma-lock.md](docs/windows-chroma-lock.md)의 '15.x 확인 범위'.

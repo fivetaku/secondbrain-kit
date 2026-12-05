@@ -93,6 +93,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 벡터 동기화 멈춤(새 기록이 의미 검색에 안 잡힘) | doctor `chroma-mcp 기동` ❌(eval_type_backport ImportError), `sb health`의 chroma-pending·chroma-log | `./install.sh` 재실행(chroma-mcp 고정 도구 설치). 밀린 대기분은 원인을 없앤 뒤 claude-mem 워커가 다시 떠야 채워진다 |
 | 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 5초)을 올린다. 질의는 프롬프트 앞 `SB_RECALL_QUERY_CHARS`(기본 700자)까지 보낸다 |
 | 교정 감지 알림이 전혀 없음 | `index/correction_llm.json` 또는 `SB_CORRECTION_LLM_URL`·`SB_CORRECTION_MODEL` | 설정이 없으면 원래 꺼져 있다(정상). 켜는 법은 README "교정 감지" |
+| 세션 시작에 `🚨 기록이 쌓이지 않음` | `sb health --json`의 `capture`(발화 대비 새 관측)·`observer`·`capture-marker` | 관찰기 실패면 아래 '관측이 생성 안 됨', 캡처 중단 표식이면 '세션 기록이 안 쌓임(Claude)' |
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |
 | 브리핑이 안 뜸 | `sb search --mode current`, `sb search --mode next` | 확정 사실·미결이 없으면 원래 주입하지 않는다(정상) |
 | 야간 배치 failed | `nightly_status.json`의 `failed_stages`, `nightly.log` | 해당 단계 명령을 수동 실행해 원인 확인 |

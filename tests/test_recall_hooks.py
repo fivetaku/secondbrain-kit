@@ -102,6 +102,18 @@ class RecallGateTest(_GateHarness, unittest.TestCase):
     def test_stop_passes_without_needs(self):
         self.assertIsNone(self.gate(hook_event_name='Stop', stop_hook_active=False))
 
+    def test_stop_clears_stale_needs_of_other_sessions(self):
+        # 끝난 세션의 표식이 남으면 설치기의 Stop 셸 가드가 모든 세션에서 파이썬을 띄운다 — 오래된 것만 치운다
+        gate_dir = Path(self.tmp.name)
+        stale, fresh = gate_dir / ('a' * 64 + '.needs'), gate_dir / ('b' * 64 + '.needs')
+        stale.touch()
+        fresh.touch()
+        old = time.time() - 13 * 3600
+        os.utime(stale, (old, old))
+        self.assertIsNone(self.gate(hook_event_name='Stop', stop_hook_active=False))
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
     def test_powershell_recall_counts(self):
         self.needs()
         time.sleep(0.05)
