@@ -75,6 +75,120 @@ class RerankerTests(unittest.TestCase):
         self.assertIsNone(reranker(FakeModel([1.0])).order('q', [1], ['a']))
 
 
+class ThreadedModel(FakeModel):
+    def __init__(self, scores, gate=None):
+        super().__init__(scores)
+        self.threads, self.gate = [], gate
+
+    def predict(self, pairs, batch_size=16):
+        self.threads.append(threading.current_thread().name)
+        if self.gate is not None:
+            self.gate.wait(5)
+        self.pairs = pairs
+        return self.scores[:len(pairs)]
+
+
+class RerankBudgetTests(unittest.TestCase):
+    """예측은 전용 스레드 하나에서, 시간 예산 안에 드는 상위 후보만, 앞 예측이 돌고 있으면 기다리지 않는다."""
+
+    def make(self, model, pair_s):
+        import concurrent.futures
+        r = reranker(model)
+        r.pair_s, r.measured, r.busy = pair_s, time.time(), threading.Lock()
+        r.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='rerank')
+        self.addCleanup(r.worker.shutdown, wait=True)
+        return r
+
+    def test_reranks_only_the_head_that_fits_the_budget(self) -> None:
+        model = ThreadedModel([0.1, 0.2, 0.9])
+        with patch.object(sb_recalld, 'RERANK_BUDGET', 1.5):
+            out = self.make(model, 0.5).order('q', [1, 2, 3, 4, 5], ['a', 'b', 'c', 'd', 'e'])
+        self.assertEqual(len(model.pairs), 3)                  # 1.5초 / 쌍당 0.5초
+        self.assertEqual(sorted(out[:3]), [1, 2, 3])
+        self.assertEqual(out[3:], [4, 5])                       # 예산 밖 후보는 결합 순서 그대로
+        self.assertTrue(model.threads[0].startswith('rerank'))  # 요청 스레드가 아니라 전용 스레드
+
+    def test_deadline_shrinks_the_head_or_skips(self) -> None:
+        model = ThreadedModel([0.1, 0.2, 0.9, 0.4])
+        r = self.make(model, 1.0)
+        with patch.object(sb_recalld, 'RERANK_BUDGET', 10.0):
+            out = r.order('q', list(range(1, 11)), ['t'] * 10, time.perf_counter() + 4.5)
+            self.assertEqual(len(model.pairs), 4)              # 남은 4.5초 / 쌍당 1초(0.5초 안에만 부르면 4)
+            self.assertEqual(out[4:], list(range(5, 11)))
+            self.assertIsNone(r.order('q', [1, 2, 3], ['a', 'b', 'c'], time.perf_counter() - 0.1))
+        self.assertEqual(len(model.threads), 1)                 # 마감이 지났으면 예측하지 않는다
+
+    def test_skips_when_not_even_two_candidates_fit(self) -> None:
+        model = ThreadedModel([0.5, 0.5])
+        with patch.object(sb_recalld, 'RERANK_BUDGET', 1.5):
+            self.assertIsNone(self.make(model, 1.0).order('q', [1, 2, 3], ['a', 'b', 'c']))
+        self.assertEqual(model.threads, [])
+
+    def test_remeasures_in_the_background_after_the_interval(self) -> None:
+        model = ThreadedModel([0.5, 0.5, 0.5])
+        r = self.make(model, 1.0)
+        r.measured = time.time() - sb_recalld.RERANK_REMEASURE - 1
+        with patch.object(sb_recalld, 'RERANK_BUDGET', 1.5):
+            self.assertIsNone(r.order('q', [1, 2, 3], ['a', 'b', 'c']))   # 이번 요청은 재순위 없이 답한다
+            r.worker.submit(lambda: None).result(5)                       # 뒤에서 잰 예측이 끝날 때까지
+            self.assertEqual(model.pairs, [('q', 'a'), ('q', 'b')])        # 두 쌍만 다시 잰다
+            self.assertTrue(model.threads[0].startswith('rerank'))
+            self.assertLess(r.pair_s, 1.0)                                 # 새 측정값으로 바뀐다
+            self.assertIsNotNone(r.order('q', [1, 2, 3], ['a', 'b', 'c']))  # 빨라졌으면 다시 재순위한다
+
+    def test_model_is_exposed_only_after_pair_time_is_measured(self) -> None:
+        import types
+        r = sb_recalld.Reranker.__new__(sb_recalld.Reranker)
+        r.model = r.error = r.backend = r.pair_s = None
+        seen = []
+
+        class Encoder:
+            fail = False
+
+            def __init__(self, *a, **kw):
+                assert sb_recalld.Reranker.predict_lock.locked()   # 생성도 다른 재순위기의 예측과 겹치지 않게 잠금 안에서
+
+            def predict(self, pairs, batch_size=16):
+                seen.append(r.model)
+                if Encoder.fail:
+                    raise RuntimeError('probe failed')
+                return [0.0] * len(pairs)
+        torch = types.SimpleNamespace(backends=types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False)),
+                                      set_num_threads=lambda n: None)
+        fakes = {'torch': torch, 'sentence_transformers': types.SimpleNamespace(CrossEncoder=Encoder)}
+        with patch.dict(sys.modules, fakes), patch.object(sb_recalld, '_openvino_gpu', return_value=None):
+            r._load()
+            self.assertEqual(seen, [None, None])        # 측정 중에는 요청에 모델이 보이지 않는다
+            self.assertIsInstance(r.model, Encoder)
+            self.assertIsNotNone(r.pair_s)
+            self.assertEqual(r.backend, 'torch-cpu')
+            Encoder.fail, r.model, r.pair_s = True, None, None
+            r._load()
+        self.assertIsNone(r.model)                        # 측정이 실패하면 예산 없는 모델을 내놓지 않는다
+        self.assertIn('probe failed', r.error)
+
+    def test_does_not_queue_behind_a_running_prediction(self) -> None:
+        model = ThreadedModel([0.5, 0.5])
+        r = self.make(model, 0.01)
+        r.busy.acquire()
+        self.assertIsNone(r.order('q', [1, 2], ['a', 'b']))
+        r.busy.release()
+        self.assertEqual(model.threads, [])
+
+    def test_gives_up_after_twice_the_budget_and_frees_the_slot_later(self) -> None:
+        gate = threading.Event()
+        model = ThreadedModel([0.9, 0.1], gate)
+        r = self.make(model, 0.01)
+        with patch.object(sb_recalld, 'RERANK_BUDGET', 0.05):
+            self.assertIsNone(r.order('q', [1, 2], ['a', 'b']))
+            self.assertIsNone(r.order('q', [1, 2], ['a', 'b']))  # 앞 예측이 아직 도는 동안은 건너뛴다
+        gate.set()
+        r.worker.submit(lambda: None).result(5)                   # 앞 예측이 끝날 때까지
+        self.assertTrue(r.busy.acquire(timeout=1))
+        r.busy.release()
+        self.assertEqual(len(model.threads), 1)
+
+
 class TextsTests(unittest.TestCase):
     def test_texts_includes_facts_and_bounds_json_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -230,6 +344,14 @@ class EngineHybridTests(unittest.TestCase):
         self.assertTrue(d['gate']['pass'])
         self.assertEqual(d['gate']['matched'], 3)
         e.reranker.order.assert_called_once()
+
+    def test_reranker_gets_the_response_deadline(self) -> None:
+        e, patches = engine(self.LEX, [(20, 0.9), (10, 0.5)], order=[20, 10, 11], texts={10: 'a', 11: 'b', 20: 'c'})
+        before = time.perf_counter()
+        self.run_recall(e, patches)
+        deadline = e.reranker.order.call_args.args[3]
+        self.assertGreaterEqual(deadline, before + sb_recalld.RESPONSE_DEADLINE)
+        self.assertLessEqual(deadline, time.perf_counter() + sb_recalld.RESPONSE_DEADLINE)
 
     def test_falls_back_to_keyword_order_without_vectors(self) -> None:
         e, patches = engine(self.LEX, None)

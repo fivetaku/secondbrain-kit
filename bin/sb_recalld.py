@@ -20,9 +20,11 @@
   python bin/sb_recalld.py ensure     # 떠 있지 않으면 백그라운드로 띄운다
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -202,6 +204,26 @@ RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')
 # 회수 한 번(약 1.5초)에 비해 무시할 만한 비용이라 기본으로 둔다(2026-11-23). A는 이전 입력(title·subtitle·narrative).
 TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'C').upper()
 TEXT_MAX_CHARS = 4000
+# 재순위 시간 예산(2026-12-05). 그래픽 가속이 없는 저전력 노트북(배터리)에서 후보 30개 재순위가 51초 걸려 회수 훅(5초)이
+# 매번 빈손이었다. 후보 한 쌍당 시간을 재어 예산 안에 드는 상위 몇 개만 재순위하고, 2개도 못 들면 결합 순서를 그대로 쓴다.
+# 그 PC의 인텔 내장 그래픽(OpenVINO GPU)에서는 같은 모델이 CPU보다 17배 빨랐다(후보 30·입력 512: 51초→3.0초).
+# 입력 길이는 mps 가 아니면 256: 재생 80문항에서 관련 비율 30·512 .455, 30·256 .441, 20·512 .420, 15·512 .392(재순위 끔 .333).
+RERANK_BUDGET = float(os.environ.get('SB_RECALLD_RERANK_BUDGET', '1.5'))
+RERANK_MAXLEN = int(os.environ.get('SB_RECALLD_RERANK_MAXLEN', '0') or 0)   # 0 = mps 512, 그 밖 256
+RERANK_THREADS = int(os.environ.get('SB_RECALLD_RERANK_THREADS', '0') or 0)   # 0 = torch 기본(CPU에서만 적용)
+RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | torch | openvino
+RERANK_REMEASURE = 600.0   # 예산 부족으로 건너뛴 뒤 이 간격마다 뒤에서 다시 잰다(전원 연결 등으로 빨라졌는지)
+# 응답 마감(2026-12-05). 훅은 서버 답을 SB_RECALLD_TIMEOUT(5초) 기다린다. 키워드 자리 대기(FTS_WAIT 3초)와 재순위 대기(예산의 2배)가
+# 겹치면 7초를 넘길 수 있어, 재순위는 이 마감(훅 대기보다 1초 앞)까지 남은 시간만 쓴다.
+def _response_deadline():
+    try:   # 훅의 recalld_timeout() 과 같은 해석: 비었거나 0 이하·숫자가 아니면 5초
+        v = float(os.environ.get('SB_RECALLD_TIMEOUT') or 5)
+    except ValueError:
+        v = 5.0
+    return max(1.0, (v if v > 0 else 5.0) - 1.0)
+
+
+RESPONSE_DEADLINE = _response_deadline()
 
 
 def _local_hour(now):
@@ -378,18 +400,82 @@ class Vectors:
         return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
 
+def _openvino_gpu():
+    """openvino 패키지가 있고 그래픽 장치(인텔 내장 등)가 보이면 'GPU', 아니면 None."""
+    try:
+        import openvino as ov
+        return 'GPU' if 'GPU' in ov.Core().available_devices else None
+    except Exception:  # noqa: BLE001 — 패키지 없음·드라이버 오류면 torch 로 돈다
+        return None
+
+
+class _OpenVinoReranker:
+    """CrossEncoder.predict 와 같은 꼴(질의·문서 쌍 → 점수)로 OpenVINO 장치에서 돈다. 처음 한 번 PyTorch 모델을
+    OpenVINO 형식(16비트)으로 바꿔 SB_HOME/models 에 두고, 컴파일 결과도 캐시한다. 인텔 내장 GPU 점수는 PyTorch CPU 와
+    순위 상관 .998~1.0, 상위 3개 일치(2026-12-05, 후보 30·입력 256, 질의 4개). 변환본은 모델 스냅샷별 폴더에
+    임시 폴더로 만든 뒤 이름을 바꿔 넣는다(저장이 도중에 끊겨도 반쯤 파일을 읽지 않게)."""
+
+    def __init__(self, device, max_length):
+        import numpy as np
+        import openvino as ov
+        from transformers import AutoTokenizer
+        self.np, self.max_length = np, max_length
+        self.tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, local_files_only=True)
+        base = Path(sb_config.sb_path('models')) / RERANK_MODEL.replace('/', '--')
+        from huggingface_hub import try_to_load_from_cache
+        config = try_to_load_from_cache(RERANK_MODEL, 'config.json')
+        out = base / ('openvino-' + (Path(config).parent.name[:12] if isinstance(config, str) else 'local'))
+        xml = out / 'model.xml'
+        if not xml.exists():
+            import torch
+            from transformers import AutoModelForSequenceClassification
+            source = AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL, local_files_only=True).eval()
+            example = self.tokenizer(['q'], ['d'], truncation=True, max_length=max_length, padding='max_length', return_tensors='pt')
+            with torch.no_grad():
+                converted = ov.convert_model(source, example_input={'input_ids': example['input_ids'],
+                                                                     'attention_mask': example['attention_mask']})
+            tmp = out.with_name(f'{out.name}.tmp{os.getpid()}')
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            ov.save_model(converted, str(tmp / 'model.xml'), compress_to_fp16=True)
+            shutil.rmtree(out, ignore_errors=True)
+            os.replace(tmp, out)
+        core = ov.Core()
+        model = core.read_model(str(xml))
+        model.reshape({inp.get_any_name(): [-1, max_length] for inp in model.inputs})
+        self.compiled = core.compile_model(model, device, {'PERFORMANCE_HINT': 'LATENCY',
+                                                           'CACHE_DIR': str(base / 'openvino-cache')})
+
+    def predict(self, pairs, batch_size=16):
+        enc = self.tokenizer([q for q, _ in pairs], [t for _, t in pairs], truncation=True,
+                             max_length=self.max_length, padding='max_length', return_tensors='np')
+        out = self.compiled([enc['input_ids'].astype('int64'), enc['attention_mask'].astype('int64')])
+        return self.np.asarray(out[0]).reshape(-1)
+
+
 class Reranker:
     # 2026-10-21: ThreadingHTTPServer 가 요청마다 스레드를 띄워 mps 위에서 predict 가 동시에 돌면
     # Metal 'failed assertion _status < MTLCommandBufferStatusCommitted' 로 프로세스가 죽었다(동시 16요청 재현).
+    # 재순위기가 여럿인 프로세스(시험의 Engine 여럿)에서도 예측은 한 번에 하나다 — 인스턴스마다 전용 스레드가 있어도 같은 장치를 쓴다.
     predict_lock = threading.Lock()
     """한국어 재순위기(KURE-Reranker-nano, 149M). 후보 30개 질의당 약 0.25초(mps).
     재순위 순위와 들어온 결합 순위를 RRF k=10 으로 섞는다 — 재순위 점수만 쓰면 정확한 복합명사 질의에서
-    결합 순위보다 떨어졌다(MRR .576→.520). 적재 전·실패 시 None(결합 순위 그대로)."""
+    결합 순위보다 떨어졌다(MRR .576→.520). 적재 전·실패 시 None(결합 순위 그대로).
+
+    적재·예측은 전용 스레드 하나에서만 한다. 요청 스레드마다 예측하면 mps 에서는 동시 실행으로 프로세스가 죽었고
+    (2026-10-21, Metal 'failed assertion'), 윈도우 CPU 에서는 요청 스레드마다 계산 스레드 묶음이 새로 생겨 하루 만에
+    수백 개로 늘었다(2026-12-05, 717개). 예산(RERANK_BUDGET) 안에 드는 상위 후보만 재순위하고, 앞 예측이 아직
+    돌고 있으면 기다리지 않는다."""
 
     def __init__(self):
         self.model = None
         self.error = None
-        threading.Thread(target=self._load, daemon=True).start()
+        self.backend = None
+        self.pair_s = None          # 후보 한 쌍 예측에 걸리는 초(적재 때 재고 예측마다 갱신)
+        self.measured = 0.0
+        self.busy = threading.Lock()
+        self.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='rerank')
+        self.worker.submit(self._load)
 
     def _load(self):
         try:
@@ -397,15 +483,73 @@ class Reranker:
             from sentence_transformers import CrossEncoder
             import torch
             device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-            self.model = CrossEncoder(RERANK_MODEL, device=device, max_length=512, local_files_only=True)
+            maxlen = RERANK_MAXLEN or (512 if device == 'mps' else 256)
+            model, backend = None, 'torch-' + device
+            gpu = _openvino_gpu() if device == 'cpu' and RERANK_DEVICE in ('auto', 'openvino') else None
+            probe = [('기준 확인', '기록 ' * maxlen)] * 2
+            # 모델 생성(가중치를 장치로 옮김)도 다른 재순위기의 예측과 겹치면 mps 에서 프로세스가 죽는다(시험에서 재현) —
+            # 생성부터 측정까지 한 잠금 안에서 한다.
+            with self.predict_lock:
+                if gpu:
+                    try:
+                        model, backend = _OpenVinoReranker(gpu, maxlen), 'openvino-' + gpu
+                    except Exception as exc:  # noqa: BLE001 — 변환·컴파일 실패면 torch CPU 로 돌고 이유는 남긴다
+                        sys.stderr.write(f'sb_recalld: openvino reranker failed, using torch: {type(exc).__name__}: {exc}\n')
+                if model is None:
+                    if device == 'cpu' and RERANK_THREADS > 0:
+                        torch.set_num_threads(RERANK_THREADS)
+                    model = CrossEncoder(RERANK_MODEL, device=device, max_length=maxlen, local_files_only=True)
+                model.predict(probe, batch_size=16)   # 첫 예측은 준비 비용이 섞여 버리고 두 번째로 잰다
+                began = time.perf_counter()
+                model.predict(probe, batch_size=16)
+                self.pair_s = (time.perf_counter() - began) / len(probe)
+            self.backend, self.measured = backend, time.time()
+            self.model = model   # 쌍당 시간을 잰 뒤에야 내놓는다 — 그 전 요청이 예산 없이 후보를 다 넘기지 않게
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)[:300]
 
-    def order(self, query, ids, texts):
+    def _predict(self, pairs):
+        model = self.model
+        if model is None:
+            return None
+        with self.predict_lock:   # 잠금을 기다린 시간은 쌍당 시간에 넣지 않는다
+            began = time.perf_counter()
+            scores = model.predict(pairs, batch_size=16)
+            self.pair_s = (time.perf_counter() - began) / len(pairs)
+        self.measured = time.time()
+        return scores
+
+    def _remeasure(self, pairs):
+        if self.busy.acquire(blocking=False):
+            self.worker.submit(self._predict, pairs).add_done_callback(lambda _f: self.busy.release())
+
+    def order(self, query, ids, texts, deadline=None):
+        """deadline(time.perf_counter 기준)을 주면 그때까지 남은 시간으로 예산·대기를 줄인다."""
         if self.model is None or len(ids) < 2:
             return None
-        with self.predict_lock:
-            scores = self.model.predict([(query, t) for t in texts], batch_size=16)
+        worker = getattr(self, 'worker', None)
+        if worker is None:   # 시험용 가짜 모델(예산·전용 스레드 없이 바로 예측)
+            return self._blend(ids, self.model.predict([(query, t) for t in texts], batch_size=16))
+        left = RERANK_BUDGET * 2 if deadline is None else deadline - time.perf_counter()
+        budget = max(0.0, min(RERANK_BUDGET, left))
+        k = min(len(ids), int(budget / max(self.pair_s or 0.0, 1e-6)))
+        pairs = [(query, t) for t in texts]
+        if k < 2:
+            if time.time() - self.measured > RERANK_REMEASURE:
+                self._remeasure(pairs[:2])
+            return None
+        if not self.busy.acquire(blocking=False):
+            return None
+        future = worker.submit(self._predict, pairs[:k])
+        future.add_done_callback(lambda _f: self.busy.release())
+        try:
+            scores = future.result(timeout=max(0.0, min(RERANK_BUDGET * 2, left)))
+        except concurrent.futures.TimeoutError:
+            return None
+        return self._blend(ids[:k], scores) + ids[k:]
+
+    @staticmethod
+    def _blend(ids, scores):
         rank = {i: r for r, i in enumerate(sorted(range(len(ids)), key=lambda i: -float(scores[i])), 1)}
         blended = [1 / (11 + i) + 1 / (10 + rank[i]) for i in range(len(ids))]   # ids 는 결합 순위대로 들어온다
         return [ids[i] for i in sorted(range(len(ids)), key=lambda i: -blended[i])]
@@ -611,7 +755,7 @@ class Engine:
         emb = embed(query) if embed else None
         spent['embed'] = lap()
         used = {}   # 계측: 이번 응답에 재순위기가 쓰였는가·단계별 ms(_hybrid 가 채운다)
-        ranked = self._hybrid(query, lexical, used, emb) if HYBRID else None
+        ranked = self._hybrid(query, lexical, used, emb, laps[0] + RESPONSE_DEADLINE) if HYBRID else None
         lap()
         if ranked:   # 보여줄 순서만 하이브리드 순서로 바꾸고, 판정은 아래에서 키워드 순서로 한다
             by_id = {r[0]: r for r in lexical}
@@ -711,7 +855,7 @@ class Engine:
             return 'none'
         return 'on' if used else 'off'
 
-    def _hybrid(self, query, lexical, used=None, emb=None):
+    def _hybrid(self, query, lexical, used=None, emb=None, deadline=None):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
         used(dict)를 주면 재순위기가 순서를 돌려줬는지(rerank — 실패·미적재면 False, 순서가 실제로 달라졌는지는 아님)를 적어 준다 — 계측용, 결과는 같다."""
         used = {} if used is None else used
@@ -727,7 +871,7 @@ class Engine:
         ids = [i for i in order if i in texts]
         mark = time.perf_counter()
         try:
-            reordered = self.reranker.order(query, ids, [texts[i] for i in ids]) if self.reranker else None
+            reordered = self.reranker.order(query, ids, [texts[i] for i in ids], deadline) if self.reranker else None
         except Exception:  # noqa: BLE001
             reordered = None
         used['rerank'] = (time.perf_counter() - mark) * 1000
@@ -822,7 +966,9 @@ def serve(port, idle_hours):
                 vec = v.health() if v else {'vectors': False, 'vectors_error': None,
                                             'vectors_age_s': None, 'vectors_next_retry_s': None}
                 return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID}, **vec,
-                                            reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error))
+                                            reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
+                                            reranker_backend=rr and rr.backend,
+                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000)))
             if url.path == '/recall':
                 try:
                     q = (qs.get('q') or [''])[0][:500]
