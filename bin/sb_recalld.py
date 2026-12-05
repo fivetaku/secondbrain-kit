@@ -446,7 +446,7 @@ class Engine:
         self.lock = threading.Lock()
         self.last_sync = self.last_full = 0.0
         self.df, self.n_docs, self.df_max_id = Counter(), 1, 0
-        self.sync(force=True)
+        self._startup_sync()
         self.vectors = Vectors() if HYBRID else None
         self.reranker = Reranker() if HYBRID and os.environ.get('SB_RECALLD_RERANK', '1') == '1' else None
         self.intent, self.intent_mtime = None, 0.0
@@ -465,6 +465,19 @@ class Engine:
                 self.intent, self.intent_mtime = sb_intent.load(path), m
         except (OSError, ImportError):
             self.intent = None
+
+    def _startup_sync(self):
+        """기동 동기화. 문서가 든 색인이 이미 있으면 그 색인으로 바로 회수하고, 전체 검사(Kiwi 판이 바뀌었으면 재구축)는
+        뒤에서 돈다. 재구축은 한 트랜잭션(WAL)이라 끝날 때까지 회수는 이전 색인을 읽는다. 색인이 없거나 비었으면 다 만든 뒤 받는다.
+        2026-12-05: 키트 갱신으로 Kiwi 판이 바뀐 윈도우 PC에서 기동 재구축(맥 사본 137초)을 기다리느라 회수가 매번 10초 넘게 걸렸다."""
+        try:
+            self._load_df()
+        except (sqlite3.Error, ValueError):   # 색인 파일이 없거나 못 읽음(경로 설정 오류는 아래 동기화가 기록하고 계속 서비스)
+            self.df_max_id = 0
+        if self.df_max_id <= 0:
+            return self.sync(force=True)
+        self.last_sync = time.time()   # 뒤 전체 검사가 끝나기 전 요청이 따로 동기화를 띄우지 않게
+        threading.Thread(target=self._sync_now, kwargs={'force': True}, daemon=True).start()
 
     def sync(self, force=False):
         """force=True(기동 시)만 요청 전에 끝낸다. 평소에는 백그라운드 스레드 하나로 돌리고 즉시 돌아간다."""
