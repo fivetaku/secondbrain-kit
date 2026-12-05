@@ -127,6 +127,10 @@ class Schema17Tests(_SchemaReadPaths, unittest.TestCase):
     SCHEMA = FIXTURES / 'schema-17.0.2.sql'
 
 
+class Schema1722Tests(_SchemaReadPaths, unittest.TestCase):
+    SCHEMA = FIXTURES / 'schema-17.2.2.sql'
+
+
 class ReadCheckedTests(unittest.TestCase):
     def test_tested_range_not_widened(self):
         self.assertFalse(sb_claude_mem.in_tested('15.18.3'))
@@ -147,11 +151,13 @@ class ReadCheckedTests(unittest.TestCase):
         self.assertFalse(sb_claude_mem.in_tested('17.0.2'))
         self.assertTrue(sb_claude_mem.read_checked('17.0.2'))
         self.assertFalse(sb_claude_mem.read_checked('17.0.3'))
+        self.assertTrue(sb_claude_mem.read_checked('17.2.2'))
+        self.assertFalse(sb_claude_mem.in_tested('17.2.2'))
         with mock.patch.object(sb_claude_mem, 'installed_version', return_value='17.0.2'):
             self.assertIn('읽기 경로만', sb_health.check_claude_mem_version()['msg'])
 
     def test_worker_args_parse(self):
-        for v in ('15.18.3', '17.0.2'):
+        for v in ('15.18.3', '17.0.2', '17.2.2'):
             with self.subTest(v=v):
                 text = (FIXTURES / ('%s.cjs' % v)).read_text(encoding='utf-8')
                 withs, ver, ok = sb_claude_mem.parse_worker_spec(text)

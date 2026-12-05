@@ -7,6 +7,7 @@ claude-mem 워커는 벡터 동기화용 chroma-mcp 를 자기 인자로 띄운�
   13.24.x~13.28.x  onnxruntime>=1.20, protobuf<7
   13.29.0~13.34.x  + chromadb==1.5.9
   13.35.0 이상     + pydantic<2.14 (본가가 직접 고정)
+  17.2.2 확인      + --exclude-newer <날짜> (패키지 해석 시점 고정, buildLauncherPrefix(e,r) 의 두 번째 인자)
 키트는 이 값을 복사해 두지 않고, 설치된 플러그인의 worker-service.cjs 에서 읽는다. 읽지 못하면 아래 기본값을 쓰고
 ok=False 를 돌려준다 — 경고는 부르는 쪽이 낸다.
 
@@ -15,12 +16,13 @@ _typing_extra.eval_type_backport 를 import 해 시작 즉시 죽는다(2026-10-
 
   python bin/sb_claude_mem.py          → 설치판·검증 범위·워커 인자 요약(JSON)
 """
+import datetime
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # 설치기가 새로 깔 때 쓰는 권장판(오너 맥 실가동판). 바꾸면 TESTED·tests/fixtures/claude-mem 도 함께 본다.
 RECOMMENDED = '13.34.2'
@@ -36,7 +38,9 @@ TESTED = ('13.24.23', '13.34.2')
 #   돌려 모두 통과. restart 명령·/api/health pid·기동 백필·/api/memory/save 본문 형식은 정적 대조로 확인.
 #   17.0.2 (2026-11-30, 이슈 #12): 같은 방법. 키트가 읽는 표의 열·FTS·트리거가 15.18.3 과 같고 워커 인자도 같다.
 #   /api/health 에서 workerPath 가 빠졌고(키트는 pid 만 씁) /api/memory/save 가 경로형 project 를 정규화한다(키트는 이름형만 보냄).
-READ_CHECKED = ('15.18.3', '17.0.2')
+#   17.2.2 (2026-12-05): 윈도우 실가동 PC 의 DB 스키마(tests/fixtures/claude-mem/schema-17.2.2.sql)로 같은 읽기 경로 시험을 통과.
+#   키트가 읽는 표·열은 17.0.2 와 같다. 워커 인자에는 --exclude-newer 가 더해졌다(위 표).
+READ_CHECKED = ('15.18.3', '17.0.2', '17.2.2')
 PYDANTIC_PIN = 'pydantic<2.14'
 # 파싱 실패 시 기본값 = 권장판의 워커 인자
 FALLBACK_WITH = ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9']
@@ -125,7 +129,8 @@ def installed_version(root: Optional[Path] = None) -> Optional[str]:
     return root.name if root else None
 
 
-_PREFIX = re.compile(r'static buildLauncherPrefix\(\w+\)\{(.{0,1200}?)\}(?=static\b|\}|$)', re.S)
+# 17.x 부터 두 번째 인자(--exclude-newer 날짜)를 받는다: buildLauncherPrefix(e,r){…,...r?["--exclude-newer",r]:[],…}
+_PREFIX = re.compile(r'static buildLauncherPrefix\([\w$]+(?:,([\w$]+))?\)\{(.{0,1200}?)\}(?=static\b|\}|$)', re.S)
 _VER = r'([0-9]+(?:\.[0-9]+)*(?:[-+.][0-9A-Za-z.]+)?)'
 
 
@@ -142,7 +147,13 @@ def parse_worker_spec(text: str) -> Tuple[List[str], str, bool]:
     found = _PREFIX.findall(text)
     if len(found) != 1:
         return fail
-    body = found[0]
+    excl, body = found[0]
+    if excl:
+        # 두 번째 인자는 --exclude-newer 펼치기 한 곳에만 써야 한다. 그 밖에서 쓰면 실제 인자를 모른다.
+        spread = r'\.\.\.' + re.escape(excl) + r'\?\["--exclude-newer",' + re.escape(excl) + r'\]:\[\],'
+        body, n = re.subn(spread, '', body)
+        if n != 1 or re.search(r'(?<![\w$.])' + re.escape(excl) + r'(?![\w$])', body):
+            return fail
     # 본문에 return·chroma-mcp 지정·배열 펼치기가 각각 하나여야 한다(분기마다 다른 인자를 돌려주면 모른다)
     if len(re.findall(r'\breturn\b', body)) != 1 or len(re.findall(r'chroma-mcp==', body)) != 1 \
             or len(re.findall(r'\.flatMap\(', body)) > 1:
@@ -179,6 +190,65 @@ def parse_worker_spec(text: str) -> Tuple[List[str], str, bool]:
     return withs, ver, True
 
 
+_EXCL_DEFAULT = re.compile(r'static resolveExcludeNewer\([\w$]+\)\{if\([\w$]+===void 0\)return ([\w$]+);')
+_EXCL_DATE = re.compile(r'(\d{4})-(\d{2})-(\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?'
+                        r'(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?', re.I | re.ASCII)   # JS \d 처럼 아스키 숫자만
+
+
+def _valid_exclude_date(value: str) -> bool:
+    """워커(resolveExcludeNewer)와 같은 판정: 날짜 또는 날짜시각(시간대 표기 필수), 연도 2000~2999, 실제 있는 날."""
+    m = _EXCL_DATE.fullmatch(value)
+    if not m:
+        return False
+    y, mo, d = (int(x) for x in m.groups())
+    try:
+        datetime.date(y, mo, d)
+    except ValueError:
+        return False
+    return 2000 <= y <= 2999
+
+
+def parse_exclude_newer(text: str) -> Optional[str]:
+    """worker-service.cjs 의 --exclude-newer 기본날(17.x). 없거나 모호하면 None — 16.x 이하의 워커는 이 인자를 쓰지 않는다."""
+    found = _EXCL_DEFAULT.findall(text or '')
+    if len(found) != 1:
+        return None
+    vals = _defs(text, found[0], r'="([^"\\]*)"')
+    if len(_defs(text, found[0], r'=')) != 1 or len(vals) != 1 or not _valid_exclude_date(vals[0]):
+        return None
+    return vals[0]
+
+
+def resolve_exclude_newer(default: Optional[str], settings: Optional[Dict[str, object]] = None) -> Optional[str]:
+    """워커가 실제로 넘기는 --exclude-newer 값(워커와 같은 규칙). UV_EXCLUDE_NEWER 가 있으면 uv 가 직접 읽으므로 플래그를
+    붙이지 않는다. CLAUDE_MEM_CHROMA_EXCLUDE_NEWER 는 환경변수가 있으면(빈 값이라도) 설정보다 앞선다(워커 applyEnvOverrides).
+    빈 문자열이면 끄고, 'default'·없음·잘못된 값이면 기본날이다."""
+    if not default or (os.environ.get('UV_EXCLUDE_NEWER') or '').strip():
+        return None
+    key = 'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER'
+    raw = os.environ[key] if key in os.environ else (settings or {}).get(key)
+    if raw is None:
+        return default
+    value = raw.strip() if isinstance(raw, str) else ''
+    if raw == '':
+        return None
+    if value == 'default' or not _valid_exclude_date(value):
+        return default
+    return value.upper()
+
+
+def worker_exclude_newer(root: Optional[Path] = None, settings: Optional[Dict[str, object]] = None) -> Optional[str]:
+    """설치된 워커가 chroma-mcp 에 붙이는 --exclude-newer 값. 16.x 이하이거나 못 읽으면 None."""
+    root = root or plugin_root()
+    if not root:
+        return None
+    try:
+        text = (root / 'scripts' / 'worker-service.cjs').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    return resolve_exclude_newer(parse_exclude_newer(text), settings)
+
+
 def worker_chroma_spec(root: Optional[Path] = None) -> Tuple[List[str], str, bool]:
     """설치된 워커의 (--with 목록, chroma-mcp 버전, 읽기 성공). 플러그인이 없거나 못 읽으면 기본값과 False."""
     root = root or plugin_root()
@@ -198,11 +268,13 @@ def python_version(settings: Optional[dict] = None) -> str:
     return str(v).strip() or DEFAULT_PYTHON   # 설정 JSON 의 숫자(3.12)도 문자열로
 
 
-def worker_args(withs: List[str], chroma_ver: str) -> List[str]:
-    """워커와 같은 uvx 인자(--python 은 부르는 쪽이 앞에 붙인다)."""
+def worker_args(withs: List[str], chroma_ver: str, exclude_newer: Optional[str] = None) -> List[str]:
+    """워커와 같은 uvx 인자(--python 은 부르는 쪽이 앞에 붙인다). 순서도 워커와 같다: --with …, --exclude-newer, --from."""
     out: List[str] = []
     for w in withs:
         out += ['--with', w]
+    if exclude_newer:
+        out += ['--exclude-newer', exclude_newer]
     return out + ['--from', 'chroma-mcp==%s' % chroma_ver, 'chroma-mcp']
 
 
@@ -256,7 +328,13 @@ def summary() -> dict:
     v = installed_version(root)
     return {'installed': v, 'recommended': RECOMMENDED, 'tested': list(TESTED), 'in_tested': in_tested(v),
             'read_checked': read_checked(v),
-            'worker_with': withs, 'chroma_mcp': ver, 'parsed': ok, 'tool_requirements': tool_requirements(withs)}
+            'worker_with': withs, 'chroma_mcp': ver, 'parsed': ok, 'tool_requirements': tool_requirements(withs),
+            'exclude_newer': worker_exclude_newer(root, _settings())}
+
+
+def _settings() -> Dict[str, object]:
+    import sb_config
+    return sb_config.claude_mem_settings() or {}
 
 
 if __name__ == '__main__':

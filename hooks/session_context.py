@@ -176,9 +176,14 @@ def _quiet_seen_version(result: dict, raw: dict) -> None:
     """claude-mem 판이 키트 검증 범위 밖이라는 경고는 그 판으로 바뀐 뒤 첫 세션에만 띄운다. 판은 세션마다 그대로라
     같은 줄이 매번 뜨면 같은 줄에 새로 생긴 경고가 묻힌다(이슈 #12: 17.0.2 자동 업그레이드 뒤 매 세션 경고).
     doctor 와 `sb health` 는 계속 보여 준다. 본 판은 logs/claude-mem-version-noticed 에 남기되, 사람이 보지 않는 세션
-    (claude -p·SDK·관찰기·자동화)은 본 것으로 치지 않는다 — 업그레이드 직후 그런 세션이 먼저 돌면 사람은 경고를 못 본다."""
+    (claude -p·SDK·관찰기·자동화)은 본 것으로 치지 않는다 — 업그레이드 직후 그런 세션이 먼저 돌면 사람은 경고를 못 본다.
+    그런 세션에는 판 경고를 넣지도 않는다(윈도우 실측: 이 수정 뒤에도 매일 도는 예약 실행이 매번 판 경고를 받아,
+    반복 경고 13건 중 9건이 그런 세션이었다 — 고칠 사람이 없는 곳에서 맥락만 차지한다)."""
     v = result.get('claude-mem-version') or {}
-    if v.get('ok') is not False or not v.get('version') or exposure_skip_reason(raw):
+    if v.get('ok') is not False or not v.get('version'):
+        return
+    if exposure_skip_reason(raw):
+        del result['claude-mem-version']
         return
     import sb_config
     path = Path(sb_config.sb_path('logs', 'claude-mem-version-noticed'))

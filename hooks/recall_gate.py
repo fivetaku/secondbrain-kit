@@ -121,6 +121,9 @@ SUBAGENT_MSG = (
 )
 
 
+# 이보다 오래된 다른 세션의 .needs 는 그 세션이 끝났다고 보고 Stop 에서 치운다(표식이 남아 있으면 모든 Stop 이 파이썬을 띄운다).
+STALE_NEEDS_HOURS = 12
+
 AGENT_TOOLS = ("Agent", "Task")
 AGENT_RECALL_PAT = ("sb timeline", "sb search", "sb recall", "get_observations", "sb state", "기록층")
 
@@ -301,6 +304,19 @@ def main() -> None:
     if event == "Stop":
         if job.get("stop_hook_active") or os.environ.get("SB_STOP_GATE", "1") == "0":
             return
+        # Stop 훅은 표식(.needs)이 하나라도 있으면 파이썬을 띄운다(설치기 stop_gate_cmd). 끝난 세션에 남은 표식이
+        # 모든 세션의 Stop 마다 파이썬을 띄우지 않게, 오래된 다른 세션 표식은 여기서 치운다.
+        import time
+        cutoff = time.time() - STALE_NEEDS_HOURS * 3600
+        try:
+            for fp in gate.glob("*.needs"):
+                try:
+                    if fp.name != key + ".needs" and fp.stat().st_mtime < cutoff:
+                        fp.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
         needs = mtime(".needs")
         if not needs:
             return

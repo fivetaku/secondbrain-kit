@@ -194,7 +194,8 @@ def check_chroma_mcp():
     env = {k: v for k, v in UTF8['env'].items()
            if k not in ('VIRTUAL_ENV', 'PYTHONHOME', 'PYTHONPATH', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV')}
     try:
-        r = subprocess.run([uvx, '--python', py] + sb_claude_mem.worker_args(withs, ver) + ['--help'], cwd=str(HOME), timeout=UVX_TIMEOUT,
+        excl = sb_claude_mem.worker_exclude_newer(settings=s)
+        r = subprocess.run([uvx, '--python', py] + sb_claude_mem.worker_args(withs, ver, excl) + ['--help'], cwd=str(HOME), timeout=UVX_TIMEOUT,
                            **dict(UTF8, env=env))
     except subprocess.TimeoutExpired:
         return rec('⚠', 'chroma-mcp 기동', '%d초 안에 안 뜸(첫 실행은 패키지 내려받기로 오래 걸림) — 다시 확인' % UVX_TIMEOUT)

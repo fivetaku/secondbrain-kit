@@ -18,6 +18,7 @@ EXPECTED = {
     '13.24.23': ['onnxruntime>=1.20', 'protobuf<7'],
     '13.34.2': ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9'],
     '13.39.0': ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9', 'pydantic<2.14'],
+    '17.2.2': ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9', 'pydantic<2.14'],
 }
 
 
@@ -58,6 +59,45 @@ class ParseTests(unittest.TestCase):
         withs, ver, ok = cm.parse_worker_spec(text)
         self.assertTrue(ok)
         self.assertEqual(withs, ['onnxruntime>=1.20'])
+
+
+class ExcludeNewerTests(unittest.TestCase):
+    """17.x 워커는 buildLauncherPrefix(e,r) 의 r 로 --exclude-newer 를 붙인다(기본날은 resolveExcludeNewer 가 돌려줌)."""
+
+    def test_default_date_only_in_17x(self):
+        self.assertEqual(cm.parse_exclude_newer(fixture('17.2.2')), '2026-11-25T00:00:00Z')
+        for version in ('13.34.2', '13.39.0', '17.0.2'):
+            self.assertIsNone(cm.parse_exclude_newer(fixture(version)), version)
+
+    def test_second_param_used_elsewhere_is_unreadable(self):
+        text = ('var Q=["a"],N="0.2.6";class A{static buildLauncherPrefix(e,r){let n=Q.flatMap(o=>["--with",o]);'
+                'return["--python",e,...n,...r?["--exclude-newer",r]:[],r,"--from",`chroma-mcp==${N}`,"chroma-mcp"]}static b(){}}')
+        self.assertFalse(cm.parse_worker_spec(text)[2])
+
+    def test_resolve_like_worker(self):
+        d = '2026-11-25T00:00:00Z'
+        with mock.patch.dict(os.environ, {'UV_EXCLUDE_NEWER': ''}):
+            os.environ.pop('CLAUDE_MEM_CHROMA_EXCLUDE_NEWER', None)
+            self.assertEqual(cm.resolve_exclude_newer(d, None), d)
+            self.assertEqual(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': 'default'}), d)
+            self.assertIsNone(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': ''}))
+            self.assertEqual(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '2026-10-01'}), '2026-10-01')
+            self.assertEqual(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '2026-10-01t00:00:00z'}),
+                             '2026-10-01T00:00:00Z')
+            self.assertEqual(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '2026-02-30'}), d)
+            self.assertIsNone(cm.resolve_exclude_newer(None, None))
+            self.assertEqual(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '٢٠٢٦-10-01'}), d)   # 아스키 숫자만
+        with mock.patch.dict(os.environ, {'UV_EXCLUDE_NEWER': '', 'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': ''}):
+            self.assertIsNone(cm.resolve_exclude_newer(d, {'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '2026-10-01'}))   # 환경변수가 앞선다
+        with mock.patch.dict(os.environ, {'UV_EXCLUDE_NEWER': '', 'CLAUDE_MEM_CHROMA_EXCLUDE_NEWER': '2026-09-01'}):
+            self.assertEqual(cm.resolve_exclude_newer(d, {}), '2026-09-01')
+        with mock.patch.dict(os.environ, {'UV_EXCLUDE_NEWER': '2026-01-01'}):
+            self.assertIsNone(cm.resolve_exclude_newer(d, None))   # uv 가 환경변수를 직접 읽는다
+
+    def test_worker_args_order_matches_worker(self):
+        self.assertEqual(cm.worker_args(['a'], '0.2.6', '2026-11-25T00:00:00Z'),
+                         ['--with', 'a', '--exclude-newer', '2026-11-25T00:00:00Z',
+                          '--from', 'chroma-mcp==0.2.6', 'chroma-mcp'])
 
 
 class RequirementTests(unittest.TestCase):
