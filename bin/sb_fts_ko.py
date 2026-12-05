@@ -86,6 +86,8 @@ def open_index(index_path: str = None, create: bool = True) -> "sqlite3.Connecti
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path.as_uri() + ('?mode=rwc' if create else '?mode=ro'), uri=True)
     if create:
+        # WAL: 색인 쓰기(시간당 build·recalld sync) 중에도 회수 읽기가 막히지 않게 한다(2026-12-05, delete 모드에서 FTS 5~70초 대기)
+        conn.execute('PRAGMA journal_mode=WAL')
         with conn:
             conn.execute('CREATE TABLE IF NOT EXISTS ko_docs (obs_id INTEGER PRIMARY KEY, project TEXT, content_hash TEXT, tokenizer TEXT, indexed_at INTEGER)')
             conn.execute('CREATE VIRTUAL TABLE IF NOT EXISTS ko_fts USING fts5(obs_id UNINDEXED, project UNINDEXED, body)')
