@@ -148,6 +148,8 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 
 - 형태소 색인과 벡터 스냅샷을 합친 뒤 관련도 문턱을 넘는 결과만 주입한다(질의 명사가 1위 기록에 3개 이상, 또는 2개 이상이면서 질의의 60% 이상 일치. 겹친 단어 중 드문 단어가 하나는 있어야 한다).
 - 재순위(선택): venv에 `sentence-transformers`가 있고 재순위 모델(기본 `nlpai-lab/KURE-Reranker-nano`)이 로컬 캐시에 있을 때만 켜진다. 키트는 둘 다 설치하지 않으며, 없으면 합친 순위를 그대로 쓴다.
+  - 장치: 맥은 Apple GPU(mps). 인텔 내장 그래픽이 있는 PC는 venv에 `openvino`를 넣으면 그 GPU로 돈다(처음 한 번 모델을 `SB_HOME/models`에 변환하고 컴파일 결과를 캐시한다). 그래픽 가속이 없는 저전력 노트북 CPU는 후보 30개 재순위가 수십 초 걸려(2026-12-05 배터리 상태 51초) 사실상 쓸 수 없다. 같은 PC의 내장 그래픽은 입력 256토큰에서 1.5초였다.
+  - 시간 예산: 후보 한 쌍에 걸리는 시간을 재어 `SB_RECALLD_RERANK_BUDGET`(1.5초) 안에 드는 상위 후보만 재순위한다. 2개도 못 들면 재순위 없이 답하고, 10분마다 뒤에서 다시 잰다(전원 연결로 빨라지면 다시 쓴다). 앞 재순위가 아직 돌고 있거나 예산의 2배를 넘기면 기다리지 않는다. 그래서 재순위가 느려도 회수가 빈손이 되지 않는다. 장치·한 쌍 시간은 `/health`의 `reranker_backend`·`reranker_pair_ms`.
 - 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 질의가 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
 - 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
 
@@ -202,6 +204,10 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALLD_AUTOSTART` | `1` | `0`이면 훅·명령이 서버를 자동으로 띄우지 않는다 |
 | `SB_RECALLD_RERANK` | `1` | `0`이면 재순위를 끈다(재순위 패키지·모델이 있을 때만 의미가 있다) |
 | `SB_RERANK_MODEL` | `nlpai-lab/KURE-Reranker-nano` | 재순위 모델. 로컬 캐시에 있어야 한다(내려받지 않는다) |
+| `SB_RECALLD_RERANK_BUDGET` | `1.5` | 재순위에 쓸 시간(초). 이 안에 드는 상위 후보만 재순위한다 |
+| `SB_RECALLD_RERANK_DEVICE` | `auto` | `auto`(mps → OpenVINO GPU → CPU) · `torch`(OpenVINO를 쓰지 않음). `openvino`는 지금 `auto`와 같게 돈다(mps가 있으면 mps, GPU가 없으면 CPU) |
+| `SB_RECALLD_RERANK_MAXLEN` | mps 512, 그 밖 256 | 재순위 입력 토큰 상한. 재생 80문항 관련 비율 512 .455, 256 .441(재순위 끔 .333) |
+| `SB_RECALLD_RERANK_THREADS` | `0` | CPU 재순위 스레드 수(0이면 torch 기본) |
 | **오류 회수·교정 감지** | | |
 | `SB_ERROR_RECALL` | `1` | `0`이면 오류 시점 회수를 끈다 |
 | `SB_ERROR_RECALL_AB` | 없음 | `1`이면 세션 해시로 절반은 회수하지 않는 대조군으로 둔다(효과 측정용) |
