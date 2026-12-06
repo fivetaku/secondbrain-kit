@@ -208,7 +208,18 @@ TEXT_MAX_CHARS = 4000
 # 매번 빈손이었다. 후보 한 쌍당 시간을 재어 예산 안에 드는 상위 몇 개만 재순위하고, 2개도 못 들면 결합 순서를 그대로 쓴다.
 # 그 PC의 인텔 내장 그래픽(OpenVINO GPU)에서는 같은 모델이 CPU보다 17배 빨랐다(후보 30·입력 512: 51초→3.0초).
 # 입력 길이는 mps 가 아니면 256: 재생 80문항에서 관련 비율 30·512 .455, 30·256 .441, 20·512 .420, 15·512 .392(재순위 끔 .333).
-RERANK_BUDGET = float(os.environ.get('SB_RECALLD_RERANK_BUDGET', '1.5'))
+# 예산 기본값은 자동(2026-12-06): 응답 마감까지 남은 시간을 다 쓴다. 같은 PC 같은 그래픽에서도 한 쌍이 40~249ms로 흔들려 고정 숫자는 금방
+# 낡았다(1.5초로는 느릴 때 후보 6개만 재순위). 숫자를 주면 그 초를 상한으로 쓴다(예전 동작).
+def _rerank_budget():
+    raw = (os.environ.get('SB_RECALLD_RERANK_BUDGET') or 'auto').strip()
+    try:
+        v = float(raw)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+RERANK_BUDGET = _rerank_budget()   # None = 자동(응답 마감까지)
 RERANK_MAXLEN = int(os.environ.get('SB_RECALLD_RERANK_MAXLEN', '0') or 0)   # 0 = mps 512, 그 밖 256
 RERANK_THREADS = int(os.environ.get('SB_RECALLD_RERANK_THREADS', '0') or 0)   # 0 = torch 기본(CPU에서만 적용)
 RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | torch | openvino
@@ -530,8 +541,10 @@ class Reranker:
         worker = getattr(self, 'worker', None)
         if worker is None:   # 시험용 가짜 모델(예산·전용 스레드 없이 바로 예측)
             return self._blend(ids, self.model.predict([(query, t) for t in texts], batch_size=16))
-        left = RERANK_BUDGET * 2 if deadline is None else deadline - time.perf_counter()
-        budget = max(0.0, min(RERANK_BUDGET, left))
+        left = RESPONSE_DEADLINE if deadline is None else deadline - time.perf_counter()
+        # 자동 예산은 남은 시간의 절반 — 고정 예산처럼 대기 여유를 2배 둔다. 남은 시간을 다 채우면 한 쌍이 측정보다
+        # 조금만 느려도 대기를 넘겨 재순위를 통째로 버린다(같은 PC에서 한 쌍이 40~249ms로 흔들렸다).
+        budget = max(0.0, left / 2 if RERANK_BUDGET is None else min(RERANK_BUDGET, left))
         k = min(len(ids), int(budget / max(self.pair_s or 0.0, 1e-6)))
         pairs = [(query, t) for t in texts]
         if k < 2:
@@ -543,7 +556,7 @@ class Reranker:
         future = worker.submit(self._predict, pairs[:k])
         future.add_done_callback(lambda _f: self.busy.release())
         try:
-            scores = future.result(timeout=max(0.0, min(RERANK_BUDGET * 2, left)))
+            scores = future.result(timeout=max(0.0, left if RERANK_BUDGET is None else min(RERANK_BUDGET * 2, left)))
         except concurrent.futures.TimeoutError:
             return None
         return self._blend(ids[:k], scores) + ids[k:]
@@ -968,7 +981,8 @@ def serve(port, idle_hours):
                 return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID}, **vec,
                                             reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
                                             reranker_backend=rr and rr.backend,
-                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000)))
+                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000),
+                                            reranker_budget_s=RERANK_BUDGET, response_deadline_s=RESPONSE_DEADLINE))
             if url.path == '/recall':
                 try:
                     q = (qs.get('q') or [''])[0][:500]
@@ -1047,9 +1061,40 @@ def query(text, project, limit, as_json, port=None):
     return 0
 
 
+STAGE_MARGIN = 0.5   # 키워드·벡터 단계가 응답 마감에서 먼저 쓰는 시간(그 PC 평소 0.3~0.5초)
+
+
+def rerank_bench(timeout=900):
+    """설치기·점검용: 재순위기를 이 프로세스에서 적재해 장치·한 쌍 시간·회수 한 번에 재순위할 후보 수를 돌려준다.
+    OpenVINO 장치면 이때 모델 변환·컴파일 캐시가 만들어져 회수 서버의 첫 기동이 빨라진다."""
+    r = Reranker()
+    end = time.time() + timeout
+    while r.model is None and r.error is None and time.time() < end:
+        time.sleep(0.5)
+    r.worker.shutdown(wait=False)
+    out = {'ok': r.model is not None, 'backend': r.backend, 'error': r.error, 'budget_s': RERANK_BUDGET,
+           'deadline_s': RESPONSE_DEADLINE, 'pair_ms': None, 'candidates': 0, 'all_s': None}
+    if r.model is not None and r.pair_s:
+        avail = (RESPONSE_DEADLINE - STAGE_MARGIN) / 2   # Reranker.order 의 자동 예산과 같은 식(남은 시간의 절반)
+        avail = avail if RERANK_BUDGET is None else min(RERANK_BUDGET, avail)
+        out.update(pair_ms=round(r.pair_s * 1000), candidates=max(0, min(CANDIDATES, int(avail / r.pair_s))),
+                   all_s=round(CANDIDATES * r.pair_s, 2))
+    elif r.model is None and not r.error:
+        out['error'] = 'timeout loading reranker'
+    return out
+
+
+def bench_line(out):
+    if not out['ok']:
+        return '재순위기 적재 실패: %s' % (out.get('error') or '?')
+    budget = '자동(응답 마감 %.0f초까지 남은 시간의 절반)' % out['deadline_s'] if out['budget_s'] is None else '%.1f초' % out['budget_s']
+    return '%s, 한 쌍 %sms, 후보 %d개 모두 %s초 → 회수 한 번에 상위 %d개 재순위(예산 %s)' % (
+        out['backend'], out['pair_ms'], CANDIDATES, out['all_s'], out['candidates'], budget)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop'))
+    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop', 'rerank-bench'))
     ap.add_argument('text', nargs='?', default='')
     ap.add_argument('--project', help='기본: 현재 폴더 이름(claude-mem project). SB_RECALL_ROOT_PROJECT=1 이면 워크스페이스 루트 폴더 이름')
     ap.add_argument('--global', dest='glob', action='store_true')
@@ -1076,6 +1121,13 @@ def main():
         except Exception:  # noqa: BLE001
             print('not running')
         return 0
+    if a.cmd == 'rerank-bench':
+        out = rerank_bench()
+        if a.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(bench_line(out))
+        return 0 if out['ok'] else 1
     if a.cmd == 'serve':
         return serve(a.port, a.idle_hours)
     if a.cmd == 'ensure':

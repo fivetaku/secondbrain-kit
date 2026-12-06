@@ -118,6 +118,68 @@ class RerankBudgetTests(unittest.TestCase):
             self.assertIsNone(r.order('q', [1, 2, 3], ['a', 'b', 'c'], time.perf_counter() - 0.1))
         self.assertEqual(len(model.threads), 1)                 # 마감이 지났으면 예측하지 않는다
 
+    def test_auto_budget_uses_half_the_time_left_to_the_deadline(self) -> None:
+        model = ThreadedModel([0.1, 0.2, 0.9, 0.4, 0.3])
+        r = self.make(model, 1.0)
+        with patch.object(sb_recalld, 'RERANK_BUDGET', None), patch.object(sb_recalld, 'RESPONSE_DEADLINE', 7.0):
+            r.order('q', list(range(1, 11)), ['t'] * 10, time.perf_counter() + 9.0)
+            self.assertEqual(len(model.pairs), 4)              # 남은 9초의 절반 / 쌍당 1초 (대기 여유 2배)
+            r.pair_s = 1.0                                      # 가짜 모델의 실측(거의 0초)을 되돌린다
+            r.order('q', list(range(1, 11)), ['t'] * 10)
+            self.assertEqual(len(model.pairs), 3)              # 마감을 안 주면 응답 마감(7초)의 절반
+
+    def test_auto_budget_still_reranks_when_slower_than_measured(self) -> None:
+        import concurrent.futures
+
+        class Slow(ThreadedModel):
+            def predict(self, pairs, batch_size=16):
+                clock[0] += 1.2 * len(pairs)                     # 측정(쌍당 1초)보다 20% 느리다
+                return super().predict(pairs, batch_size)
+        clock = [0.0]
+        model = Slow([0.1, 0.9, 0.5])
+        r = self.make(model, 1.0)
+        real_result = concurrent.futures.Future.result
+
+        def result(fut, timeout=None):                          # 가짜 시계로 대기 한도 안에 끝났는지 본다
+            value = real_result(fut, 5)
+            if timeout is not None and clock[0] > timeout:
+                raise concurrent.futures.TimeoutError
+            return value
+        with patch.object(sb_recalld, 'RERANK_BUDGET', None), patch.object(concurrent.futures.Future, 'result', result):
+            out = r.order('q', [1, 2, 3, 4, 5, 6, 7], ['t'] * 7, time.perf_counter() + 6.5)
+        self.assertEqual(len(model.pairs), 3)                  # 남은 6.5초의 절반 / 1초
+        self.assertIsNotNone(out)                              # 3.6초 걸려도 대기 한도(남은 6.5초) 안이라 재순위를 쓴다
+
+    def test_budget_setting_parses_auto_and_numbers(self) -> None:
+        for raw, want in (('', None), ('auto', None), ('abc', None), ('0', None), ('-1', None), ('4', 4.0), ('1.5', 1.5)):
+            with patch.dict(os.environ, {'SB_RECALLD_RERANK_BUDGET': raw}):
+                self.assertEqual(sb_recalld._rerank_budget(), want, raw)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('SB_RECALLD_RERANK_BUDGET', None)
+            self.assertIsNone(sb_recalld._rerank_budget())
+
+    def test_bench_reports_device_pair_time_and_candidates(self) -> None:
+        class Loaded:
+            def __init__(self):
+                import concurrent.futures
+                self.model, self.error, self.backend = object(), None, 'openvino-GPU'
+                self.pair_s = getattr(Loaded, 'pair_s_override', 0.05)
+                self.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        with patch.object(sb_recalld, 'Reranker', Loaded), patch.object(sb_recalld, 'RERANK_BUDGET', None), \
+                patch.object(sb_recalld, 'RESPONSE_DEADLINE', 4.0):
+            out = sb_recalld.rerank_bench(timeout=1)
+        self.assertEqual((out['ok'], out['backend'], out['pair_ms'], out['candidates'], out['all_s']),
+                         (True, 'openvino-GPU', 50, 30, 1.5))    # (4초 − 키워드·벡터 몫 0.5초) / 2 / 0.05 = 35 → 후보 상한 30
+        self.assertIn('상위 30개', sb_recalld.bench_line(out))
+        with patch.object(sb_recalld, 'Reranker', Loaded), patch.object(sb_recalld, 'RERANK_BUDGET', None), \
+                patch.object(sb_recalld, 'RESPONSE_DEADLINE', 4.0):
+            Loaded.pair_s_override = 0.1
+            slow = sb_recalld.rerank_bench(timeout=1)
+        self.assertEqual(slow['candidates'], 17)                # 3.5초 / 2 / 0.1 (대기 여유 2배)
+        Loaded.pair_s_override = 0.05
+        with patch.object(sb_recalld, 'Reranker', Loaded), patch.object(sb_recalld, 'RERANK_BUDGET', 1.0):
+            self.assertEqual(sb_recalld.rerank_bench(timeout=1)['candidates'], 20)   # 고정 예산 1초 / 0.05
+
     def test_skips_when_not_even_two_candidates_fit(self) -> None:
         model = ThreadedModel([0.5, 0.5])
         with patch.object(sb_recalld, 'RERANK_BUDGET', 1.5):
