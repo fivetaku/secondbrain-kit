@@ -147,8 +147,9 @@ def superseded_ids() -> Set[int]:
     for entry in (st.values() if isinstance(st, dict) else []):
         if isinstance(entry, dict):
             out.update(i for i in entry.get('supersedes', []) if isinstance(i, int) and not isinstance(i, bool))
-            if entry.get('deleted_at') and isinstance(entry.get('obs_id'), int):
-                out.add(entry['obs_id'])
+            if entry.get('deleted_at'):   # 조각 분할된 메모리는 obs_ids 에 조각 관측이 모두 있다
+                out.update(i for i in entry.get('obs_ids', [entry.get('obs_id')])
+                           if isinstance(i, int) and not isinstance(i, bool))
     return out
 
 

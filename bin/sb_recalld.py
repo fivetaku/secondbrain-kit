@@ -11,16 +11,21 @@
     → 관련 결과 유지 98%, 무관 질문 주입률 100% → 30%
 
   GET /health                         {"ok":true,"max_id":…}
-  GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass"}}
+  GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass","judge_id","vectors","rerank"}}
+      계측 필드(2026-11-17, 순서·주입에는 영향 없음): gate.judge_id = 판정에 쓴 문서 id(없으면 null),
+      gate.vectors = on(벡터 결합 순서 사용) | off(벡터가 켜져 있으나 이번 응답엔 못 씀 → 키워드 순서) | none(하이브리드 꺼짐),
+      gate.rerank = 재순위기가 이번 순서에 쓰였는가, items[].lex_rank = 키워드 후보 안 순위(1부터, 벡터로만 잡혔으면 null)
   GET /wiki?q=…&limit=3               {"enabled":bool, "items":[…], "gate":{…}} — 위키 볼트(sb_wiki, 설정 있을 때만)
 
   python bin/sb_recalld.py serve [--port 37791] [--idle-hours 6]
   python bin/sb_recalld.py ensure     # 떠 있지 않으면 백그라운드로 띄운다
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -28,6 +33,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,8 +45,13 @@ import sb_wiki  # noqa: E402
 
 PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
 DB = ''
-# 색인 동기화 최소 간격(초). 동기화는 원장 전수 대조라 기록 수에 비례해 느려지므로 요청 경로 밖(백그라운드)에서 돈다.
+# 색인 동기화 최소 간격(초). 평소엔 새 기록만 색인·df에 더한다(1~2초).
+# 원장 전수 대조(ensure_current)와 df 전체 재계산은 기록 25만 건에서 합쳐 17초가 걸려 같은 프로세스의
+# 회수 요청을 3배 느리게 했다(2026-11-29 실측). 그래서 기동 때와 FULL_SYNC_EVERY마다만 한다.
+# 시간당 색인 잡은 색인의 수정·삭제를 바로잡지만 이 프로세스의 df는 건드리지 않는다. 그래서 df에는
+# 수정·삭제가 다음 전체 검사까지(최대 FULL_SYNC_EVERY) 늘게 반영된다. df는 드문 단어 판정(비율 10% 미만)에만 쓴다.
 SYNC_EVERY = float(os.environ.get('SB_RECALLD_SYNC_EVERY', '20'))
+FULL_SYNC_EVERY = float(os.environ.get('SB_RECALLD_FULL_SYNC_EVERY', '21600'))
 FRESH_MINUTES = 20         # 이보다 새 실시간 관찰은 회상 대상에서 뺀다(훅의 enrich 와 같은 기준)
 GATE_MATCHED, GATE_MATCHED_LOW, GATE_COVERAGE = 3, 2, 0.6
 RARE_DF = 0.10             # 이 비율 미만의 기록에만 나오는 단어를 '드문 단어'로 본다
@@ -100,73 +111,294 @@ def ensure_running(port=None):
 
 
 # 하이브리드(2026-10-20): 키워드 후보 + 벡터 후보를 점수 결합한 뒤 한국어 재순위기로 섞어 고친다.
+SHARE_WINDOW_DEFAULT = 3   # 훅이 실제로 주입하는 건수(SB_RECALL_MAX 기본 3). 훅은 넉넉히(limit 10) 묻고 앞의 3건을 쓴다
+
+
+def _project_key(name) -> str:
+    try:
+        import sb_scope
+        return sb_scope.project_key(name)
+    except Exception:  # noqa: BLE001
+        return str(name or '').strip()
+
+
+def share_window(limit: int) -> int:
+    """같은 프로젝트 몫을 셀 상위 구간 — 주입되는 앞쪽 N건(SB_RECALLD_SHARE_WINDOW, 기본 3)과 limit 중 작은 값.
+    limit 10 으로 물어도 몫은 앞 3건 기준(2건)이다. 끝에 붙이면 주입되는 앞 3건이 그대로라 효과가 없었다(11-16 검토)."""
+    try:
+        w = int(os.environ.get('SB_RECALLD_SHARE_WINDOW') or SHARE_WINDOW_DEFAULT)
+    except ValueError:
+        w = SHARE_WINDOW_DEFAULT
+    return max(1, min(w if w > 0 else SHARE_WINDOW_DEFAULT, limit))
+
+
+def same_min(limit: int) -> int:
+    """상위 limit 안에 둘 같은 프로젝트 최소 건수. 기본 ceil(limit*2/3)(limit 3이면 2).
+    SB_RECALLD_SAME_MIN: 정수면 건수, 0~1 사이 소수면 비율, 0이면 끈다. 값이 틀리면(nan·inf 포함) 기본값."""
+    import math
+    dflt = -(-2 * limit // 3)
+    raw = (os.environ.get('SB_RECALLD_SAME_MIN') or '').strip()
+    if not raw:
+        return dflt
+    try:
+        v = float(raw)
+    except ValueError:
+        return dflt
+    if not math.isfinite(v):
+        return dflt
+    if v <= 0:
+        return 0
+    n = -(-int(v * limit * 1000) // 1000) if v < 1 else int(v)
+    return min(n, limit)
+
+
+def same_project_share(rows, project, limit, proj_of, k=None, window=None, eligible=None):
+    """상위 window 건(주입되는 앞쪽) 안 같은 프로젝트가 k건보다 적으면, window 밖의 같은 프로젝트 후보 중
+    eligible(r) 를 통과한 것으로 window 안 가장 아래의 다른 프로젝트 항목을 바꾼다. 밀려난 항목은 window 바로 뒤로 간다.
+    proj_of(r) 는 '같은 프로젝트인가'(참/거짓) 또는 project 문자열(project 와 정확 일치 비교)을 돌려준다.
+    eligible 이 없으면 모두 통과. 후보가 모자라면 있는 만큼만. 결과는 상위 limit 건."""
+    window = share_window(limit) if window is None else max(0, min(window, limit))
+    k = same_min(window) if k is None else min(k, window)
+    rows = list(rows)
+    if not project or k <= 0 or not rows:
+        return rows[:limit]
+
+    def same(r):
+        v = proj_of(r)
+        return v if isinstance(v, bool) else v == project
+    top = rows[:window]
+    have = sum(1 for r in top if same(r))
+    need = max(0, k - have)
+    extra = [r for r in rows[window:] if same(r) and (eligible is None or eligible(r))][:need]
+    if not extra:
+        return rows[:limit]
+    displaced = []
+    for i in range(len(top) - 1, -1, -1):
+        if len(displaced) == len(extra):
+            break
+        if not same(top[i]):
+            displaced.insert(0, top.pop(i))
+    extra = extra[:len(displaced)]
+    taken = {id(r) for r in extra}
+    rest = [r for r in rows[window:] if id(r) not in taken]
+    return (top + extra + displaced + rest)[:limit]
+
+
 # 실사용 프롬프트 200개(정답=그 프롬프트에서 기록된 관측) 평가 근거는 secondbrain RESEARCH/hybrid-search-quality_20261020_1600.
 # 주입 여부 판정(gate)은 그대로 키워드 1위 문서로 한다 — DOE로 맞춘 주입률을 바꾸지 않기 위해서다.
 HYBRID = os.environ.get('SB_RECALLD_HYBRID', '1') == '1'
 CANDIDATES = 30            # 결합·재순위 후보 수
+# 키워드 검색(MATCH)에 넣는 단어 상한 — 문서 빈도(df)가 낮은 것부터. 단어 수십 개를 OR 로 묶으면 bm25 가 기록 대부분을 점수 매겨
+# 느려진다(운영 51개 이상 중앙값 3.5초). 509건 격리 실험에서 40개는 MRR 차이 CI −0.009~+0.005, 키워드 검색 중앙값
+# 1.44→0.49초(2026-12-03). 판정(문턱)은 전체 단어로 한다. 0 이면 상한 없음.
+MATCH_TOKENS = int(os.environ.get('SB_RECALLD_MATCH_TOKENS', '40'))
+# 키워드 검색 동시 실행 상한(2026-12-05). 훅은 5초 뒤 포기하지만 서버의 검색은 끝까지 돌아, 버려진 검색이 쌓이면
+# 동시 FTS 5개가 각 95~121초로 서로를 늦췄다. 자리를 FTS_WAIT 초 안에 못 잡으면 빈 결과(gate.busy)로 바로 돌려준다.
+FTS_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get('SB_RECALLD_FTS_SLOTS', '2'))))
+FTS_WAIT = float(os.environ.get('SB_RECALLD_FTS_WAIT', '3'))
 FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
-VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '1800'))   # 벡터 스냅샷 갱신 간격(초)
+VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '86400'))   # 벡터 스냅샷 갱신 간격(초)
+_start, _end = os.environ.get('SB_RECALLD_VEC_REFRESH_HOURS', '3-6').split('-')
+VEC_REFRESH_HOURS = (int(_start), int(_end))   # 갱신을 시작해도 되는 시각(시작 포함, 끝 제외)
+VEC_RETRY_FIRST, VEC_RETRY_MAX = 120.0, 1800.0   # 갱신 실패 뒤 대기(두 배씩, 상한)
 RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')
+# C(facts·concepts 포함): 긴 질의 hit@5 +4%p(95% CI 0~+9%p), 비용은 지연 중앙값 +70ms(짧은 질의 +110ms).
+# 회수 한 번(약 1.5초)에 비해 무시할 만한 비용이라 기본으로 둔다(2026-11-23). A는 이전 입력(title·subtitle·narrative).
+TEXT_VARIANT = os.environ.get('SB_RECALLD_RERANK_TEXT_VARIANT', 'C').upper()
+TEXT_MAX_CHARS = 4000
+# 재순위 시간 예산(2026-12-05). 그래픽 가속이 없는 저전력 노트북(배터리)에서 후보 30개 재순위가 51초 걸려 회수 훅(5초)이
+# 매번 빈손이었다. 후보 한 쌍당 시간을 재어 예산 안에 드는 상위 몇 개만 재순위하고, 2개도 못 들면 결합 순서를 그대로 쓴다.
+# 그 PC의 인텔 내장 그래픽(OpenVINO GPU)에서는 같은 모델이 CPU보다 17배 빨랐다(후보 30·입력 512: 51초→3.0초).
+# 입력 길이는 mps 가 아니면 256: 재생 80문항에서 관련 비율 30·512 .455, 30·256 .441, 20·512 .420, 15·512 .392(재순위 끔 .333).
+# 예산 기본값은 자동(2026-12-06): 응답 마감까지 남은 시간을 다 쓴다. 같은 PC 같은 그래픽에서도 한 쌍이 40~249ms로 흔들려 고정 숫자는 금방
+# 낡았다(1.5초로는 느릴 때 후보 6개만 재순위). 숫자를 주면 그 초를 상한으로 쓴다(예전 동작).
+def _rerank_budget():
+    raw = (os.environ.get('SB_RECALLD_RERANK_BUDGET') or 'auto').strip()
+    try:
+        v = float(raw)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+RERANK_BUDGET = _rerank_budget()   # None = 자동(응답 마감까지)
+RERANK_MAXLEN = int(os.environ.get('SB_RECALLD_RERANK_MAXLEN', '0') or 0)   # 0 = mps 512, 그 밖 256
+RERANK_THREADS = int(os.environ.get('SB_RECALLD_RERANK_THREADS', '0') or 0)   # 0 = torch 기본(CPU에서만 적용)
+RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | torch | openvino
+RERANK_REMEASURE = 600.0   # 예산 부족으로 건너뛴 뒤 이 간격마다 뒤에서 다시 잰다(전원 연결 등으로 빨라졌는지)
+# 응답 마감(2026-12-05). 훅은 서버 답을 SB_RECALLD_TIMEOUT(5초) 기다린다. 키워드 자리 대기(FTS_WAIT 3초)와 재순위 대기(예산의 2배)가
+# 겹치면 7초를 넘길 수 있어, 재순위는 이 마감(훅 대기보다 1초 앞)까지 남은 시간만 쓴다.
+def _response_deadline():
+    try:   # 훅의 recalld_timeout() 과 같은 해석: 비었거나 0 이하·숫자가 아니면 5초
+        v = float(os.environ.get('SB_RECALLD_TIMEOUT') or 5)
+    except ValueError:
+        v = 5.0
+    return max(1.0, (v if v > 0 else 5.0) - 1.0)
+
+
+RESPONSE_DEADLINE = _response_deadline()
+
+
+def _local_hour(now):
+    return time.localtime(now).tm_hour
+
+
+def _quiet_hour(hour, hours=None):
+    """(3, 6) 이면 3·4·5시. (23, 2) 처럼 자정을 넘겨도 된다."""
+    start, end = hours or VEC_REFRESH_HOURS
+    return start <= hour < end if start <= end else (hour >= start or hour < end)
 
 
 class Vectors:
-    """상주 벡터 검색. 전용 스냅샷(index/chroma-recalld)을 열어 둔 채 질의마다 0.1초대로 묻는다.
-    원본은 claude-mem 워커가 쓰는 중이라 직접 열지 않는다. 갱신 중(수 초)에는 None 을 돌려 키워드만 쓰게 한다.
+    """상주 벡터 검색. 전용 스냅샷 칸(index/chroma-recalld, chroma-recalld-b)을 열어 둔 채 질의마다 0.1초대로 묻는다.
+    원본은 claude-mem 워커가 쓰는 중이라 직접 열지 않는다. 적재 전에는 None 을 돌려 키워드만 쓰게 한다.
     doc_type 은 where 로 걸지 않고 사후에 거른다 — Chroma 1.5.9 로컬은 where 일치 ID 를 전부 꺼내
-    필터를 만들어(chroma #4089) 전체의 88%에 걸리는 이 필터가 질의당 2~12초였다."""
+    필터를 만들어(chroma #4089) 전체의 88%에 걸리는 이 필터가 질의당 2~12초였다.
+
+    갱신(2026-11-30): 스냅샷 한 번이 약 14GB·50초라 30분마다 새로 뜨던 것을 하루 1회 조용한 시간대로 줄였다
+    (7일간 주입된 기록 중 24시간 안 된 것은 5.8%, 키워드 색인은 2분마다 따로 따라간다).
+    새 스냅샷은 쉬고 있는 칸에 self.lock 없이 만들고 다 연 뒤에만 바꿔 끼운다 — 만드는 동안에도 이전 컬렉션으로
+    답하고, 실패하면(원본이 쓰는 중이라 'database is locked' 등) 이전 것을 계속 쓴다."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()       # 질의와 바꿔 끼우기(col·client·stack)
+        self.building = threading.Lock()   # 새 스냅샷 만들기는 한 번에 하나
         self.col = self.client = self.stack = None
-        self.opened = 0.0
+        self.dim = self.slot = None
+        self.opened = 0.0                  # 지금 쓰는 스냅샷이 만들어진 시각
         self.error = None
-        threading.Thread(target=self._open, daemon=True).start()
+        self.backoff = self.next_retry = 0.0
+        threading.Thread(target=self.refresh, daemon=True).start()
 
-    def _open(self):
-        import contextlib
-        with self.lock:
-            self._close()
+    @staticmethod
+    def slots():
+        return [Path(sb_config.sb_path('index', 'chroma-recalld')), Path(sb_config.sb_path('index', 'chroma-recalld-b'))]
+
+    def due(self, now=None):
+        """새 스냅샷을 만들 때인가. 벡터가 없으면 바로(대기 시간만 지키고), 있으면 VEC_REFRESH 가 지나고 조용한 시간일 때만."""
+        now = time.time() if now is None else now
+        if self.building.locked() or now < self.next_retry:
+            return False
+        if self.col is None:
+            return True
+        return now - self.opened > VEC_REFRESH and _quiet_hour(_local_hour(now))
+
+    def maybe_refresh(self):
+        if self.due():
+            threading.Thread(target=self.refresh, daemon=True).start()
+
+    def refresh(self):
+        if not self.building.acquire(blocking=False):
+            return
+        try:
             try:
-                os.environ['SB_CHROMA_SNAPSHOT'] = sb_config.sb_path('index', 'chroma-recalld')
-                os.environ['SB_CHROMA_SNAPSHOT_TTL'] = '0'   # 열 때마다 원본 기준으로 새로 뜬다
-                os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
-                import importlib
-                import chromadb
-                from chromadb.config import Settings
-                import sb_search
-                importlib.import_module('sb_embedding').register()
-                stack = contextlib.ExitStack()
-                source = Path(os.environ.get('SB_CHROMA_PATH') or (sb_config.claude_mem_dir() / 'chroma'))
-                snap = stack.enter_context(sb_search._vector_snapshot(source))
-                client = chromadb.PersistentClient(path=snap, settings=Settings(anonymized_telemetry=False))
-                col = client.get_collection('cm__claude-mem')
-                col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
-                self.stack, self.client, self.col = stack, client, col
-                self.opened, self.error = time.time(), None
-            except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 키워드만 쓴다
+                new = self._build()
+            except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 이전 컬렉션(없으면 키워드만)으로 간다
                 self.error = str(exc)[:300]
-                self._close()
-                self.opened = time.time()
+                self.backoff = min(VEC_RETRY_MAX, self.backoff * 2) if self.backoff else VEC_RETRY_FIRST
+                self.next_retry = time.time() + self.backoff
+                return
+            with self.lock:   # 진행 중인 질의가 끝난 뒤 바꿔 끼우고 이전 것을 닫는다
+                old = self.client, self.stack
+                self.stack, self.client, self.col, self.dim, self.slot, self.opened = new
+                self.error, self.backoff, self.next_retry = None, 0.0, 0.0
+                self._close(*old)
+        finally:
+            self.building.release()
 
-    def _close(self):
-        for close in (getattr(self.client, 'close', None), getattr(self.stack, 'close', None)):
+    def _build(self):
+        """(stack, client, col, dim, slot, created). 기동 때(벡터 없음) 하루가 안 된 완성 칸이 있으면 복사 없이 연다
+        — recalld 전용 사본이라 다른 쓰는 쪽이 없다. 아니면 쉬고 있는 칸에 원본을 새로 뜬다."""
+        import contextlib
+        import importlib
+        import sb_search
+        os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
+        importlib.import_module('sb_embedding').register()
+        source = Path(os.environ.get('SB_CHROMA_PATH') or (sb_config.claude_mem_dir() / 'chroma'))
+        slots = self.slots()
+        created = {}
+        for slot in slots:
+            meta = sb_search._snapshot_metadata(slot, source, check_mtime=False)
+            created[slot] = meta['created_at_epoch'] if meta else None
+        ready = [s for s in slots if created[s] is not None and time.time() - created[s] < VEC_REFRESH]
+        if self.col is None and ready:
+            best = max(ready, key=created.get)
+            try:
+                return self._load(contextlib.ExitStack(), str(best), best, created[best])
+            except Exception as exc:  # noqa: BLE001 — 칸이 깨졌으면 아래에서 새로 뜬다
+                self.error = str(exc)[:300]
+        target = (next(s for s in slots if s != self.slot) if self.slot is not None
+                  else min(slots, key=lambda s: created[s] or 0.0))
+        stack = contextlib.ExitStack()
+        try:
+            snap = stack.enter_context(sb_search._vector_snapshot(source, snapshot_path=str(target), ttl=0))
+            meta = sb_search._snapshot_metadata(target, source, check_mtime=False)
+            return self._load(stack, snap, target, meta['created_at_epoch'] if meta else time.time())
+        except BaseException:
+            stack.close()
+            raise
+
+    def _load(self, stack, path, slot, created):
+        import chromadb
+        from chromadb.config import Settings
+        client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
+        try:
+            col = client.get_collection('cm__claude-mem')
+            col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
+            try:
+                one = col.get(limit=1, include=['embeddings'])['embeddings']
+                dim = len(one[0]) if one is not None and len(one) else None
+            except Exception:  # noqa: BLE001
+                dim = None
+        except BaseException:
+            self._close(client, None)
+            raise
+        return stack, client, col, dim, slot, created
+
+    def health(self, now=None):
+        now = time.time() if now is None else now
+        on = self.col is not None
+        return {'vectors': on, 'vectors_error': self.error,
+                'vectors_age_s': round(now - self.opened, 1) if on else None,
+                'vectors_next_retry_s': round(max(0.0, self.next_retry - now), 1) if self.next_retry else None}
+
+    def embed(self, query):
+        """질의 임베딩(컬렉션과 같은 함수). 벡터를 아직 못 쓰면 None."""
+        col = self.col
+        if col is None:
+            return None
+        try:
+            import sb_intent
+            ef = sb_intent.embedder(col)
+            if not ef:
+                return None
+            v = [float(x) for x in ef([query])[0]]   # numpy float32 목록은 chroma query_embeddings 가 거부한다
+            return v if self.dim is None or len(v) == self.dim else None   # 저장 벡터와 차원이 다르면 쓰지 않는다
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)[:300]
+            return None
+
+    @staticmethod
+    def _close(client, stack):
+        for close in (getattr(client, 'close', None), getattr(stack, 'close', None)):
             try:
                 if close:
                     close()
             except Exception:  # noqa: BLE001
                 pass
-        self.col = self.client = self.stack = None
 
-    def search(self, query, n):
-        if time.time() - self.opened > VEC_REFRESH and not self.lock.locked():
-            threading.Thread(target=self._open, daemon=True).start()
+    def search(self, query, n, emb=None):
+        self.maybe_refresh()
         if not self.lock.acquire(blocking=False):
             return None
         try:
             if self.col is None:
                 return None
-            r = self.col.query(query_texts=[query], n_results=n * 9, include=['metadatas', 'distances'])
+            if emb is not None:   # 의도 판정에 쓴 질의 임베딩을 그대로 — 질의마다 임베딩은 한 번
+                r = self.col.query(query_embeddings=[emb], n_results=n * 9, include=['metadatas', 'distances'])
+            else:
+                r = self.col.query(query_texts=[query], n_results=n * 9, include=['metadatas', 'distances'])
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)[:300]
             return None
@@ -182,18 +414,82 @@ class Vectors:
         return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
 
+def _openvino_gpu():
+    """openvino 패키지가 있고 그래픽 장치(인텔 내장 등)가 보이면 'GPU', 아니면 None."""
+    try:
+        import openvino as ov
+        return 'GPU' if 'GPU' in ov.Core().available_devices else None
+    except Exception:  # noqa: BLE001 — 패키지 없음·드라이버 오류면 torch 로 돈다
+        return None
+
+
+class _OpenVinoReranker:
+    """CrossEncoder.predict 와 같은 꼴(질의·문서 쌍 → 점수)로 OpenVINO 장치에서 돈다. 처음 한 번 PyTorch 모델을
+    OpenVINO 형식(16비트)으로 바꿔 SB_HOME/models 에 두고, 컴파일 결과도 캐시한다. 인텔 내장 GPU 점수는 PyTorch CPU 와
+    순위 상관 .998~1.0, 상위 3개 일치(2026-12-05, 후보 30·입력 256, 질의 4개). 변환본은 모델 스냅샷별 폴더에
+    임시 폴더로 만든 뒤 이름을 바꿔 넣는다(저장이 도중에 끊겨도 반쯤 파일을 읽지 않게)."""
+
+    def __init__(self, device, max_length):
+        import numpy as np
+        import openvino as ov
+        from transformers import AutoTokenizer
+        self.np, self.max_length = np, max_length
+        self.tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, local_files_only=True)
+        base = Path(sb_config.sb_path('models')) / RERANK_MODEL.replace('/', '--')
+        from huggingface_hub import try_to_load_from_cache
+        config = try_to_load_from_cache(RERANK_MODEL, 'config.json')
+        out = base / ('openvino-' + (Path(config).parent.name[:12] if isinstance(config, str) else 'local'))
+        xml = out / 'model.xml'
+        if not xml.exists():
+            import torch
+            from transformers import AutoModelForSequenceClassification
+            source = AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL, local_files_only=True).eval()
+            example = self.tokenizer(['q'], ['d'], truncation=True, max_length=max_length, padding='max_length', return_tensors='pt')
+            with torch.no_grad():
+                converted = ov.convert_model(source, example_input={'input_ids': example['input_ids'],
+                                                                     'attention_mask': example['attention_mask']})
+            tmp = out.with_name(f'{out.name}.tmp{os.getpid()}')
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            ov.save_model(converted, str(tmp / 'model.xml'), compress_to_fp16=True)
+            shutil.rmtree(out, ignore_errors=True)
+            os.replace(tmp, out)
+        core = ov.Core()
+        model = core.read_model(str(xml))
+        model.reshape({inp.get_any_name(): [-1, max_length] for inp in model.inputs})
+        self.compiled = core.compile_model(model, device, {'PERFORMANCE_HINT': 'LATENCY',
+                                                           'CACHE_DIR': str(base / 'openvino-cache')})
+
+    def predict(self, pairs, batch_size=16):
+        enc = self.tokenizer([q for q, _ in pairs], [t for _, t in pairs], truncation=True,
+                             max_length=self.max_length, padding='max_length', return_tensors='np')
+        out = self.compiled([enc['input_ids'].astype('int64'), enc['attention_mask'].astype('int64')])
+        return self.np.asarray(out[0]).reshape(-1)
+
+
 class Reranker:
     # 2026-10-21: ThreadingHTTPServer 가 요청마다 스레드를 띄워 mps 위에서 predict 가 동시에 돌면
     # Metal 'failed assertion _status < MTLCommandBufferStatusCommitted' 로 프로세스가 죽었다(동시 16요청 재현).
+    # 재순위기가 여럿인 프로세스(시험의 Engine 여럿)에서도 예측은 한 번에 하나다 — 인스턴스마다 전용 스레드가 있어도 같은 장치를 쓴다.
     predict_lock = threading.Lock()
     """한국어 재순위기(KURE-Reranker-nano, 149M). 후보 30개 질의당 약 0.25초(mps).
     재순위 순위와 들어온 결합 순위를 RRF k=10 으로 섞는다 — 재순위 점수만 쓰면 정확한 복합명사 질의에서
-    결합 순위보다 떨어졌다(MRR .576→.520). 적재 전·실패 시 None(결합 순위 그대로)."""
+    결합 순위보다 떨어졌다(MRR .576→.520). 적재 전·실패 시 None(결합 순위 그대로).
+
+    적재·예측은 전용 스레드 하나에서만 한다. 요청 스레드마다 예측하면 mps 에서는 동시 실행으로 프로세스가 죽었고
+    (2026-10-21, Metal 'failed assertion'), 윈도우 CPU 에서는 요청 스레드마다 계산 스레드 묶음이 새로 생겨 하루 만에
+    수백 개로 늘었다(2026-12-05, 717개). 예산(RERANK_BUDGET) 안에 드는 상위 후보만 재순위하고, 앞 예측이 아직
+    돌고 있으면 기다리지 않는다."""
 
     def __init__(self):
         self.model = None
         self.error = None
-        threading.Thread(target=self._load, daemon=True).start()
+        self.backend = None
+        self.pair_s = None          # 후보 한 쌍 예측에 걸리는 초(적재 때 재고 예측마다 갱신)
+        self.measured = 0.0
+        self.busy = threading.Lock()
+        self.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='rerank')
+        self.worker.submit(self._load)
 
     def _load(self):
         try:
@@ -201,15 +497,75 @@ class Reranker:
             from sentence_transformers import CrossEncoder
             import torch
             device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-            self.model = CrossEncoder(RERANK_MODEL, device=device, max_length=512, local_files_only=True)
+            maxlen = RERANK_MAXLEN or (512 if device == 'mps' else 256)
+            model, backend = None, 'torch-' + device
+            gpu = _openvino_gpu() if device == 'cpu' and RERANK_DEVICE in ('auto', 'openvino') else None
+            probe = [('기준 확인', '기록 ' * maxlen)] * 2
+            # 모델 생성(가중치를 장치로 옮김)도 다른 재순위기의 예측과 겹치면 mps 에서 프로세스가 죽는다(시험에서 재현) —
+            # 생성부터 측정까지 한 잠금 안에서 한다.
+            with self.predict_lock:
+                if gpu:
+                    try:
+                        model, backend = _OpenVinoReranker(gpu, maxlen), 'openvino-' + gpu
+                    except Exception as exc:  # noqa: BLE001 — 변환·컴파일 실패면 torch CPU 로 돌고 이유는 남긴다
+                        sys.stderr.write(f'sb_recalld: openvino reranker failed, using torch: {type(exc).__name__}: {exc}\n')
+                if model is None:
+                    if device == 'cpu' and RERANK_THREADS > 0:
+                        torch.set_num_threads(RERANK_THREADS)
+                    model = CrossEncoder(RERANK_MODEL, device=device, max_length=maxlen, local_files_only=True)
+                model.predict(probe, batch_size=16)   # 첫 예측은 준비 비용이 섞여 버리고 두 번째로 잰다
+                began = time.perf_counter()
+                model.predict(probe, batch_size=16)
+                self.pair_s = (time.perf_counter() - began) / len(probe)
+            self.backend, self.measured = backend, time.time()
+            self.model = model   # 쌍당 시간을 잰 뒤에야 내놓는다 — 그 전 요청이 예산 없이 후보를 다 넘기지 않게
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)[:300]
 
-    def order(self, query, ids, texts):
+    def _predict(self, pairs):
+        model = self.model
+        if model is None:
+            return None
+        with self.predict_lock:   # 잠금을 기다린 시간은 쌍당 시간에 넣지 않는다
+            began = time.perf_counter()
+            scores = model.predict(pairs, batch_size=16)
+            self.pair_s = (time.perf_counter() - began) / len(pairs)
+        self.measured = time.time()
+        return scores
+
+    def _remeasure(self, pairs):
+        if self.busy.acquire(blocking=False):
+            self.worker.submit(self._predict, pairs).add_done_callback(lambda _f: self.busy.release())
+
+    def order(self, query, ids, texts, deadline=None):
+        """deadline(time.perf_counter 기준)을 주면 그때까지 남은 시간으로 예산·대기를 줄인다."""
         if self.model is None or len(ids) < 2:
             return None
-        with self.predict_lock:
-            scores = self.model.predict([(query, t) for t in texts], batch_size=16)
+        worker = getattr(self, 'worker', None)
+        if worker is None:   # 시험용 가짜 모델(예산·전용 스레드 없이 바로 예측)
+            return self._blend(ids, self.model.predict([(query, t) for t in texts], batch_size=16))
+        left = RESPONSE_DEADLINE if deadline is None else deadline - time.perf_counter()
+        # 자동 예산은 남은 시간의 절반 — 고정 예산처럼 대기 여유를 2배 둔다. 남은 시간을 다 채우면 한 쌍이 측정보다
+        # 조금만 느려도 대기를 넘겨 재순위를 통째로 버린다(같은 PC에서 한 쌍이 40~249ms로 흔들렸다).
+        budget = max(0.0, left / 2 if RERANK_BUDGET is None else min(RERANK_BUDGET, left))
+        k = min(len(ids), int(budget / max(self.pair_s or 0.0, 1e-6)))
+        pairs = [(query, t) for t in texts]
+        if k < 2:
+            if time.time() - self.measured > RERANK_REMEASURE:
+                self._remeasure(pairs[:2])
+            return None
+        if not self.busy.acquire(blocking=False):
+            return None
+        future = worker.submit(self._predict, pairs[:k])
+        future.add_done_callback(lambda _f: self.busy.release())
+        try:
+            scores = future.result(timeout=max(0.0, left if RERANK_BUDGET is None else min(RERANK_BUDGET * 2, left)))
+        except concurrent.futures.TimeoutError:
+            return None
+        return self._blend(ids[:k], scores) + ids[k:]
+
+    @staticmethod
+    def _blend(ids, scores):
         rank = {i: r for r, i in enumerate(sorted(range(len(ids)), key=lambda i: -float(scores[i])), 1)}
         blended = [1 / (11 + i) + 1 / (10 + rank[i]) for i in range(len(ids))]   # ids 는 결합 순위대로 들어온다
         return [ids[i] for i in sorted(range(len(ids)), key=lambda i: -blended[i])]
@@ -232,17 +588,56 @@ def fuse(lexical, vector, lex_weight=LEX_WEIGHT):
     return sorted(score, key=lambda i: (-score[i], i))
 
 
+def _json_strings(value):
+    if not isinstance(value, str) or not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in parsed if isinstance(item, str) and item] if isinstance(parsed, list) else []
+
+
 class Engine:
     def __init__(self):
         import sb_fts_ko
         self.ko = sb_fts_ko
         self.ko._tokenizer()
         self.lock = threading.Lock()
-        self.last_sync = 0.0
-        self.df, self.n_docs = {}, 1
-        self.sync(force=True)
+        self.last_sync = self.last_full = 0.0
+        self.df, self.n_docs, self.df_max_id = Counter(), 1, 0
+        self._startup_sync()
         self.vectors = Vectors() if HYBRID else None
         self.reranker = Reranker() if HYBRID and os.environ.get('SB_RECALLD_RERANK', '1') == '1' else None
+        self.intent, self.intent_mtime = None, 0.0
+        self._load_intent()
+
+    def _load_intent(self):
+        """질의 의도 판정기(sb_intent) — 모델 파일이 바뀌면 다시 읽는다. SB_RECALLD_INTENT=0 이면 끈다."""
+        if os.environ.get('SB_RECALLD_INTENT', '1') == '0':
+            self.intent = None
+            return
+        try:
+            import sb_intent
+            path = sb_intent.model_path()
+            m = os.path.getmtime(path)
+            if m != self.intent_mtime:
+                self.intent, self.intent_mtime = sb_intent.load(path), m
+        except (OSError, ImportError):
+            self.intent = None
+
+    def _startup_sync(self):
+        """기동 동기화. 문서가 든 색인이 이미 있으면 그 색인으로 바로 회수하고, 전체 검사(Kiwi 판이 바뀌었으면 재구축)는
+        뒤에서 돈다. 재구축은 한 트랜잭션(WAL)이라 끝날 때까지 회수는 이전 색인을 읽는다. 색인이 없거나 비었으면 다 만든 뒤 받는다.
+        2026-12-05: 키트 갱신으로 Kiwi 판이 바뀐 윈도우 PC에서 기동 재구축(맥 사본 137초)을 기다리느라 회수가 매번 10초 넘게 걸렸다."""
+        try:
+            self._load_df()
+        except (sqlite3.Error, ValueError):   # 색인 파일이 없거나 못 읽음(경로 설정 오류는 아래 동기화가 기록하고 계속 서비스)
+            self.df_max_id = 0
+        if self.df_max_id <= 0:
+            return self.sync(force=True)
+        self.last_sync = time.time()   # 뒤 전체 검사가 끝나기 전 요청이 따로 동기화를 띄우지 않게
+        threading.Thread(target=self._sync_now, kwargs={'force': True}, daemon=True).start()
 
     def sync(self, force=False):
         """force=True(기동 시)만 요청 전에 끝낸다. 평소에는 백그라운드 스레드 하나로 돌리고 즉시 돌아간다."""
@@ -257,26 +652,69 @@ class Engine:
             return
         try:
             if force or time.time() - self.last_sync >= SYNC_EVERY:
+                began, mode, rows = time.time(), 'append', 0
                 try:
-                    r = self.ko.ensure_current()
-                    if force or not self.df or (isinstance(r, dict) and (r.get('indexed') or r.get('removed'))):
+                    if force or time.time() - self.last_full >= FULL_SYNC_EVERY:
+                        mode = 'full'
+                        self.last_full = time.time()   # 실패해도 다음 전체 검사는 한 주기 뒤(17초짜리를 2분마다 되풀이하지 않게)
+                        self.ko.ensure_current()
                         self._load_df()
-                except Exception:  # noqa: BLE001
-                    pass
+                    else:
+                        result = self.ko.append_new()
+                        rows = result.get('indexed', 0)
+                        if result.get('full'):   # 색인을 통째로 다시 만들었으면 df도 다시 센다
+                            mode = 'rebuild'
+                            self._load_df()
+                            self.last_full = time.time()
+                        else:
+                            self._add_new_df()
+                    if not force:
+                        self._load_intent()   # 야간에 다시 학습한 판정기 모델을 읽는다(모델 파일이 있을 때만, PR #11)
+                    # 느린 회수가 동기화와 겹쳤는지 훅 기록과 대조할 수 있게 동기화마다 시작 시각·걸린 시간을 남긴다
+                    sys.stderr.write(f'sb_recalld: sync mode={mode} rows={rows} start={began:.1f} '
+                                     f'took={time.time() - began:.2f}s\n')
+                except Exception as exc:  # noqa: BLE001 — 회수는 계속 서비스하고 다음 주기에 다시 한다
+                    sys.stderr.write(f'sb_recalld: sync failed: {type(exc).__name__}: {exc} start={began:.1f}\n')
                 self.last_sync = time.time()
         finally:
             self.lock.release()
 
     def _load_df(self):
-        """단어별 문서 빈도 — 드문 단어 판정용(기록 수백~수천 건이라 적재 시 한 번 계산)."""
-        from collections import Counter
+        """단어별 문서 빈도 — 드문 단어 판정용. 전체 다시 세기는 기록 25만 건에서 12초라 기동·전체 검사 때만 한다."""
         df = Counter()
-        n = 0
+        n = top = 0
+        projects = set()
         with closing(self.ko.open_index(create=False)) as conn:
-            for (body,) in conn.execute('SELECT body FROM ko_fts'):
+            for rowid, proj, body in conn.execute('SELECT rowid, project, body FROM ko_fts'):
                 n += 1
+                top = max(top, rowid)
+                projects.add(proj or '')
                 df.update(set((body or '').lower().split()))
-        self.df, self.n_docs = df, max(1, n)
+        self.df, self.n_docs, self.df_max_id = df, max(1, n), top
+        self.projects = frozenset(projects)   # 꼬리표 표기 변형(홈·대소문자·'_'/'-')을 같은 프로젝트 질의에 함께 넣는다
+
+    def _add_new_df(self):
+        """색인에 새로 들어온 기록(이 프로세스나 시간당 색인 잡이 넣은 것)만 df·꼬리표 목록에 더한다.
+        수정·삭제로 생긴 차이는 다음 전체 검사(FULL_SYNC_EVERY)에서 바로잡힌다."""
+        with closing(self.ko.open_index(create=False)) as conn:
+            rows = conn.execute('SELECT rowid, project, body FROM ko_fts WHERE rowid > ? ORDER BY rowid',
+                                (self.df_max_id,)).fetchall()
+        for _rowid, _proj, body in rows:
+            self.df.update(set((body or '').lower().split()))
+        if rows:
+            self.n_docs += len(rows)
+            self.df_max_id = rows[-1][0]
+            new = {proj or '' for _rowid, proj, _body in rows}
+            if not new <= getattr(self, 'projects', frozenset()):
+                self.projects = frozenset(getattr(self, 'projects', frozenset()) | new)
+
+    def project_tags(self, project):
+        """색인에 있는 꼬리표 중 project 와 같은 비교 키(sb_scope.project_key)인 것들 — project 자신 포함."""
+        key = _project_key(project)
+        tags = {project}
+        if key:
+            tags |= {t for t in getattr(self, 'projects', ()) if t and _project_key(t) == key}
+        return sorted(tags)
 
     def nouns(self, text):
         ident = [w.lower() for w in re.findall(r'[A-Za-z0-9_]+(?:[._/-][A-Za-z0-9_]+)*', text)]
@@ -291,25 +729,51 @@ class Engine:
         sql = 'SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?'
         params = [match]
         if project:
-            sql += ' AND project = ?'
-            params.append(project)
+            tags = [project] if isinstance(project, str) else list(project)
+            sql += ' AND project IN (%s)' % ','.join('?' * len(tags))
+            params += tags
         sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
         return conn.execute(sql, [*params, limit]).fetchall()
 
     def recall(self, query, project, limit, scope=None, allowed=None, purpose='recall'):
+        began, laps = time.time(), [time.perf_counter()]
+
+        def lap():   # 직전 지점부터 걸린 ms
+            laps.append(time.perf_counter())
+            return (laps[-1] - laps[-2]) * 1000
         self.sync()
         toks = self.nouns(query)
+        spent = {'tok': lap()}
         if not toks:
-            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}, 'tokens': [],
+            self._log_timing(query, toks, spent, {}, began, laps, 'none')
+            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False, 'judge_id': None,
+                                          'vectors': self._vectors_state(False), 'rerank': False}, 'tokens': [],
                     'filter': {'status': 'ok', 'dropped': 0, 'by_reason': {}, 'annotated': 0}}
-        match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks)
+        keep = set(sorted(toks, key=lambda t: self.df.get(t, 0))[:MATCH_TOKENS]) if 0 < MATCH_TOKENS < len(toks) else set(toks)
+        match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks if t in keep)
         width = max(limit * 2, CANDIDATES) if HYBRID else limit * 2
-        with closing(self.ko.open_index(create=False)) as conn:
-            rows = self._search(conn, match, project, width) if project else []
-            seen = {r[0] for r in rows}
-            rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
+        if not FTS_SLOTS.acquire(timeout=FTS_WAIT):
+            spent['fts'] = lap()
+            self._log_timing(query, toks, spent, {}, began, laps, 'busy')
+            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False, 'judge_id': None,
+                                          'vectors': 'busy', 'rerank': False, 'busy': True}, 'tokens': toks}
+        try:
+            with closing(self.ko.open_index(create=False)) as conn:
+                rows = self._search(conn, match, self.project_tags(project), width) if project else []
+                seen = {r[0] for r in rows}
+                rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
+        finally:
+            FTS_SLOTS.release()
+        spent['fts'] = lap()
         lexical = rows
-        ranked = self._hybrid(query, lexical) if HYBRID else None
+        clf = getattr(self, 'intent', None)
+        # 판정기가 켜졌을 때만 질의 임베딩을 미리 만든다 — 벡터 검색도 같은 임베딩을 쓴다(꺼져 있으면 지금처럼 검색이 만든다)
+        embed = getattr(self.vectors, 'embed', None) if (clf and getattr(self, 'vectors', None)) else None
+        emb = embed(query) if embed else None
+        spent['embed'] = lap()
+        used = {}   # 계측: 이번 응답에 재순위기가 쓰였는가·단계별 ms(_hybrid 가 채운다)
+        ranked = self._hybrid(query, lexical, used, emb, laps[0] + RESPONSE_DEADLINE) if HYBRID else None
+        lap()
         if ranked:   # 보여줄 순서만 하이브리드 순서로 바꾸고, 판정은 아래에서 키워드 순서로 한다
             by_id = {r[0]: r for r in lexical}
             rows = [by_id.get(i, (i, 0.0, '', '')) for i in ranked]
@@ -324,56 +788,135 @@ class Engine:
             return not (m.get('live') and m.get('epoch', 0) > cutoff) and r[0] not in dead
         # 상태층 조건 필터(sb_filter): 조회 범위·대체 메모리·신선도·scope 정책·사실 연결을 한 곳에서 판정한다.
         # 필터가 예외를 내면 예전 조건(keep)만으로 내려간다 — 단 조회 범위가 걸린 요청은 열어 주지 않는다.
-        notes, fmeta = {}, {'status': 'degraded', 'dropped': 0, 'by_reason': {}, 'annotated': 0}
+        notes, demoted = {}, set()
+        fmeta = {'status': 'degraded', 'dropped': 0, 'by_reason': {}, 'annotated': 0}
         try:
-            ctx = sb_filter.Ctx(purpose=purpose, scope_id=scope or None, project=project or None,
-                                allowed_scopes=allowed)
-            res = sb_filter.apply([r[0] for r in rows], meta, ctx, dead, limit=limit)
-            by_row = {r[0]: r for r in rows}
-            rows = [by_row[i] for i in res.kept][:limit]
-            passed = set(sb_filter.apply([r[0] for r in lexical], meta, ctx, dead, log=False).kept)
-            judge = next((r for r in lexical if r[0] in passed), None)   # 판정은 키워드 순서 그대로
+            fctx = sb_filter.Ctx(purpose=purpose, scope_id=scope or None, project=project or None,
+                                 allowed_scopes=allowed)
+            res = sb_filter.apply(list(dict.fromkeys([r[0] for r in rows] + [r[0] for r in lexical])), meta, fctx, dead)
+            passed_ids = set(res.kept)
             notes, fmeta = res.notes, res.meta()
+            demoted = {i for i, n in notes.items() if n.get('verdict') == 'demoted'}
+
+            def keep(r):   # noqa: F811 — 필터 판정으로 대신한다(C7 신선도·대체 메모리 포함)
+                return r[0] in passed_ids
         except Exception as exc:  # noqa: BLE001
             fmeta['error'] = str(exc)[:200]
             if allowed is not None:
-                rows, judge = [], None
-            else:
-                rows = [r for r in rows if keep(r)][:limit]
-                judge = next((r for r in lexical if keep(r)), None)
-        matched, cov, rare = 0, 0.0, 0
+                def keep(r):   # noqa: F811
+                    return False
+        pool = [r for r in rows if keep(r)]
+        if ranked:   # 하이브리드 순서가 떨어뜨린 키워드 후보도 같은 프로젝트 몫을 채울 예비로 뒤에 둔다
+            shown = {r[0] for r in pool}
+            pool += [r for r in lexical if r[0] not in shown and keep(r)]
         counted = [t for t in toks if t not in TASK_WORDS]   # 판정은 주제 단어로만(검색에는 모두 씀)
-        if judge and counted:
-            body = set((judge[3] or '').lower().split())
-            hit = [t for t in counted if t in body]
-            matched = len(hit)
+
+        def judge_body(body):
+            """이 본문만으로 주입 문턱을 넘는가 — 판정(1위 문서)과 같은 규칙."""
+            if not counted:
+                return 0, 0.0, False
+            words = set((body or '').lower().split())
+            hit = [t for t in counted if t in words]
             rare = (sum(1 for t in hit if self.df.get(t, 0) / self.n_docs < RARE_DF)
-                    if self.n_docs >= 50 else matched)   # 기록이 적으면 빈도 비율이 무의미
-            cov = matched / len(counted)
-        gate = gate_pass(matched, cov, rare)
+                    if self.n_docs >= 50 else len(hit))   # 기록이 적으면 빈도 비율이 무의미
+            cov = len(hit) / len(counted)
+            return len(hit), cov, gate_pass(len(hit), cov, rare)
+        own = {}
+
+        def passes(r):
+            if r[0] not in own:
+                own[r[0]] = judge_body(r[3])[2]
+            return own[r[0]]
+        pkey = _project_key(project)
+
+        def same(r):
+            return bool(pkey) and _project_key(r[2] or meta.get(r[0], {}).get('project', '')) == pkey
+        # 2026-11-16 M3-T3: 재정렬이 같은 프로젝트 우선을 깼다(같은 프로젝트 후보 3건 이상인데 다른 프로젝트 주입 31.1%).
+        # 몫은 주입되는 앞쪽 구간(share_window)에서 세고, 끌어올리는 기록은 그 자체로 주입 문턱을 넘어야 한다(11-16 검토 P1).
+        rows = same_project_share(pool, project, limit, same, window=share_window(limit), eligible=passes)
+        if demoted:   # 내보낼 limit 개 안에서만 뒤로 내린다(안정 정렬) — 강등이 결과 밖으로 밀어내지 않게
+            rows = sorted(rows, key=lambda r: r[0] in demoted)
+        alive = [r for r in lexical if keep(r)]
+        judge = alive[0] if alive else None
+        if judge and not passes(judge) and os.environ.get('SB_RECALLD_GATE_ANY') == '1':
+            # M3 Pro 리뷰 P1-3: project 쪽 1위가 약하면 문턱을 넘는 전역 후보가 있어도 gate 가 닫혀 훅이 전부 버렸다.
+            # 켜면 실제로 반환되는 기록 중 키워드 순서로 처음 문턱을 넘는 것이 판정한다. 주입률(DOE)이 바뀌므로
+            # 기본은 끔 — 그림자 재생으로 전후 gate 통과율·다른 프로젝트 주입률을 비교한 뒤 켠다.
+            returned = {r[0] for r in rows}
+            judge = next((r for r in alive if r[0] in returned and passes(r)), judge)
+        matched, cov, gate = judge_body(judge[3]) if judge else (0, 0.0, False)
+        intent, would_block = None, False
+        if gate and clf and emb is not None:   # 단어는 겹쳐도 '일 질문'이 아니면(일반 지식·일상 질문) 주입하지 않는다(PR #11)
+            try:
+                import sb_intent
+                intent = round(sb_intent.score(clf, emb), 3)
+                would_block = intent < clf['threshold']
+                # 기본은 관찰(shadow): 점수와 '막았을지'만 기록하고 주입은 그대로. enforce 일 때만 실제로 막는다.
+                # 근거: 끝단 평가에서 무관 주입 0.28→0.03 대신 업무 정답@3 −0.025 — 실사용 로그로 확인한 뒤 켠다(2026-11-16).
+                if os.environ.get('SB_RECALLD_INTENT_MODE', 'shadow') == 'enforce':
+                    gate = not would_block
+            except Exception:  # noqa: BLE001 — 판정기 오류는 기존 문턱 결과를 그대로 둔다
+                intent = None
+        lex_rank = {r[0]: n for n, r in enumerate(lexical, 1)}   # 계측: 키워드 후보 안 순위(판정은 이 순서의 첫 생존 문서)
         items = []
         for oid, score, proj, _body in rows:
             m = meta.get(oid, {})
             item = {'id': oid, 'score': round(-score, 3), 'project': proj or m.get('project', ''),
-                    'title': m.get('title', ''), 'date': m.get('date', '')}
+                    'title': m.get('title', ''), 'date': m.get('date', ''),
+                    'pass': passes((oid, score, proj, _body)),   # 이 기록 자체가 문턱을 넘는가(훅의 같은 프로젝트 우대 조건)
+                    'lex_rank': lex_rank.get(oid)}
             if oid in notes:
                 item['filter'] = notes[oid]
             items.append(item)
-        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks,
-                'filter': fmeta}
+        g = {'matched': matched, 'coverage': round(cov, 2), 'pass': gate,
+             'judge_id': judge[0] if judge else None,
+             'vectors': self._vectors_state(bool(ranked)),
+             'rerank': bool(ranked) and bool(used.get('rerank_used'))}
+        if intent is not None:
+            g['intent'], g['intent_block'] = intent, would_block
+        spent['post'] = lap()
+        self._log_timing(query, toks, spent, used, began, laps, g['vectors'])
+        return {'items': items, 'gate': g, 'tokens': toks, 'filter': fmeta}
 
-    def _hybrid(self, query, lexical):
-        """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지)."""
-        vec = self.vectors.search(query, CANDIDATES) if self.vectors else None
+    @staticmethod
+    def _log_timing(query, toks, spent, used, began, laps, vectors):
+        """회수 한 번의 단계별 시간을 recalld 로그에 한 줄(질의 원문 없이 길이·토큰 수만). vec 에는 판정기가 꺼져 있을 때
+        질의 임베딩이 들어 있다. 느린 회수가 어느 단계에서 시간을 쓰는지 보려고 남긴다(2026-12-01)."""
+        ms = lambda key, source=spent: int(round(source.get(key, 0.0)))   # noqa: E731
+        sys.stderr.write(
+            f'sb_recalld: recall chars={len(query)} toks={len(toks)} tok={ms("tok")} fts={ms("fts")} '
+            f'embed={ms("embed")} vec={ms("vec", used)} texts={ms("texts", used)} rerank={ms("rerank", used)} '
+            f'post={ms("post")} total={int(round((laps[-1] - laps[0]) * 1000))} vectors={vectors} '
+            f'reranked={int(bool(used.get("rerank_used")))} start={began:.1f}\n')
+
+    def _vectors_state(self, used):
+        """계측용 벡터 사용 표시 — none: 하이브리드가 꺼져 벡터가 아예 없음, on: 이번 응답 순서에 벡터 결합을 씀,
+        off: 벡터가 켜져 있지만 이번 응답에는 못 씀(적재 전·갱신 중·오류·결과 없음 → 키워드 순서)."""
+        if not HYBRID or getattr(self, 'vectors', None) is None:
+            return 'none'
+        return 'on' if used else 'off'
+
+    def _hybrid(self, query, lexical, used=None, emb=None, deadline=None):
+        """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지).
+        used(dict)를 주면 재순위기가 순서를 돌려줬는지(rerank — 실패·미적재면 False, 순서가 실제로 달라졌는지는 아님)를 적어 준다 — 계측용, 결과는 같다."""
+        used = {} if used is None else used
+        mark = time.perf_counter()
+        vec = self.vectors.search(query, CANDIDATES, emb) if self.vectors else None
+        used['vec'] = (time.perf_counter() - mark) * 1000
         if not vec:
             return None
         order = fuse([(r[0], -r[1]) for r in lexical[:CANDIDATES]], vec)[:CANDIDATES]
+        mark = time.perf_counter()
         texts = self._texts(order)
+        used['texts'] = (time.perf_counter() - mark) * 1000
         ids = [i for i in order if i in texts]
+        mark = time.perf_counter()
         try:
-            reordered = self.reranker.order(query, ids, [texts[i] for i in ids]) if self.reranker else None
+            reordered = self.reranker.order(query, ids, [texts[i] for i in ids], deadline) if self.reranker else None
         except Exception:  # noqa: BLE001
             reordered = None
+        used['rerank'] = (time.perf_counter() - mark) * 1000
+        used['rerank_used'] = bool(reordered)
         return reordered or ids
 
     @staticmethod
@@ -382,8 +925,22 @@ class Engine:
             return {}
         con = sqlite3.connect('file:%s?mode=ro' % Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).as_posix(), uri=True, timeout=2)
         with closing(con):
-            q = 'SELECT id, title, subtitle, narrative FROM observations WHERE id IN (%s)' % ','.join('?' * len(ids))
-            return {r[0]: '\n'.join(x or '' for x in r[1:]) for r in con.execute(q, ids)}
+            q = ('SELECT id, title, subtitle, narrative, facts, concepts FROM observations '
+                 'WHERE id IN (%s)') % ','.join('?' * len(ids))
+            out = {}
+            for oid, title, subtitle, narrative, facts, concepts in con.execute(q, ids):
+                fact_strings = _json_strings(facts)
+                concept_strings = _json_strings(concepts)
+                fields = [title or '', subtitle or '']
+                if TEXT_VARIANT == 'B':
+                    fields.extend(fact_strings)
+                    fields.append(narrative or '')
+                elif TEXT_VARIANT == 'C':
+                    fields.extend([narrative or '', *fact_strings, *concept_strings])
+                else:
+                    fields.append(narrative or '')
+                out[oid] = '\n'.join(fields)[:TEXT_MAX_CHARS]
+            return out
 
     @staticmethod
     def _meta(ids):
@@ -454,9 +1011,13 @@ def serve(port, idle_hours):
                 return
             if url.path == '/health':
                 v, rr = getattr(engine, 'vectors', None), getattr(engine, 'reranker', None)
-                return self._send(200, {'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID,
-                                        'vectors': bool(v and v.col is not None), 'vectors_error': v and v.error,
-                                        'reranker': bool(rr and rr.model is not None), 'reranker_error': rr and rr.error})
+                vec = v.health() if v else {'vectors': False, 'vectors_error': None,
+                                            'vectors_age_s': None, 'vectors_next_retry_s': None}
+                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID}, **vec,
+                                            reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
+                                            reranker_backend=rr and rr.backend,
+                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000),
+                                            reranker_budget_s=RERANK_BUDGET, response_deadline_s=RESPONSE_DEADLINE))
             if url.path == '/recall':
                 try:
                     q = (qs.get('q') or [''])[0][:500]
@@ -496,6 +1057,8 @@ def serve(port, idle_hours):
             if time.time() - state['last'] > idle_hours * 3600:
                 httpd.shutdown()
                 return
+            if getattr(engine, 'vectors', None):   # 조용한 시간에는 질의가 없으니 질의만 기다리지 않는다
+                engine.vectors.maybe_refresh()
             if time.time() - last_relabel >= 3600:   # 한 시간마다: 업무 폴더에 섞인 도구 작업 기록 자동 분리(설정 있을 때만)
                 last_relabel = time.time()
                 try:
@@ -594,11 +1157,42 @@ def query(text, project, limit, as_json, port=None, wiki=True):
     return 0
 
 
+STAGE_MARGIN = 0.5   # 키워드·벡터 단계가 응답 마감에서 먼저 쓰는 시간(그 PC 평소 0.3~0.5초)
+
+
+def rerank_bench(timeout=900):
+    """설치기·점검용: 재순위기를 이 프로세스에서 적재해 장치·한 쌍 시간·회수 한 번에 재순위할 후보 수를 돌려준다.
+    OpenVINO 장치면 이때 모델 변환·컴파일 캐시가 만들어져 회수 서버의 첫 기동이 빨라진다."""
+    r = Reranker()
+    end = time.time() + timeout
+    while r.model is None and r.error is None and time.time() < end:
+        time.sleep(0.5)
+    r.worker.shutdown(wait=False)
+    out = {'ok': r.model is not None, 'backend': r.backend, 'error': r.error, 'budget_s': RERANK_BUDGET,
+           'deadline_s': RESPONSE_DEADLINE, 'pair_ms': None, 'candidates': 0, 'all_s': None}
+    if r.model is not None and r.pair_s:
+        avail = (RESPONSE_DEADLINE - STAGE_MARGIN) / 2   # Reranker.order 의 자동 예산과 같은 식(남은 시간의 절반)
+        avail = avail if RERANK_BUDGET is None else min(RERANK_BUDGET, avail)
+        out.update(pair_ms=round(r.pair_s * 1000), candidates=max(0, min(CANDIDATES, int(avail / r.pair_s))),
+                   all_s=round(CANDIDATES * r.pair_s, 2))
+    elif r.model is None and not r.error:
+        out['error'] = 'timeout loading reranker'
+    return out
+
+
+def bench_line(out):
+    if not out['ok']:
+        return '재순위기 적재 실패: %s' % (out.get('error') or '?')
+    budget = '자동(응답 마감 %.0f초까지 남은 시간의 절반)' % out['deadline_s'] if out['budget_s'] is None else '%.1f초' % out['budget_s']
+    return '%s, 한 쌍 %sms, 후보 %d개 모두 %s초 → 회수 한 번에 상위 %d개 재순위(예산 %s)' % (
+        out['backend'], out['pair_ms'], CANDIDATES, out['all_s'], out['candidates'], budget)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop'))
+    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop', 'rerank-bench'))
     ap.add_argument('text', nargs='?', default='')
-    ap.add_argument('--project', help='기본: 현재 폴더 이름(claude-mem project)')
+    ap.add_argument('--project', help='기본: 현재 폴더 이름(claude-mem project). SB_RECALL_ROOT_PROJECT=1 이면 워크스페이스 루트 폴더 이름')
     ap.add_argument('--global', dest='glob', action='store_true')
     ap.add_argument('--limit', type=int, default=8)
     ap.add_argument('--json', action='store_true')
@@ -607,7 +1201,15 @@ def main():
     ap.add_argument('--idle-hours', type=float, default=float(os.environ.get('SB_RECALLD_IDLE_HOURS', '6')))
     a = ap.parse_args()
     if a.cmd == 'query':
-        project = '' if a.glob else (a.project or os.path.basename(os.path.normpath(os.getcwd())))
+        if a.glob:
+            project = ''
+        elif a.project:
+            project = a.project
+        elif os.environ.get('SB_RECALL_ROOT_PROJECT', '0') == '1':   # 하위 폴더에서도 워크스페이스 루트 이름으로(기본 끔)
+            import sb_scope
+            project = sb_scope.memory_project(os.getcwd())
+        else:
+            project = os.path.basename(os.path.normpath(os.getcwd()))
         return query(a.text, project, a.limit, a.json, a.port, wiki=not a.no_wiki)
     if a.cmd == 'stop':
         try:
@@ -616,6 +1218,13 @@ def main():
         except Exception:  # noqa: BLE001
             print('not running')
         return 0
+    if a.cmd == 'rerank-bench':
+        out = rerank_bench()
+        if a.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(bench_line(out))
+        return 0 if out['ok'] else 1
     if a.cmd == 'serve':
         return serve(a.port, a.idle_hours)
     if a.cmd == 'ensure':

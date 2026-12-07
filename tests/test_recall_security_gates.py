@@ -17,7 +17,7 @@ class WikiInjectExcludeTest(unittest.TestCase):
     def test_agent_written_groups_and_vaults_are_not_injected(self) -> None:
         items = [dict(PASSING, page='canon-page', group='위키'),
                  dict(PASSING, page='notes:a/b', group='노트'),
-                 dict(PASSING, page='demo:joseph/x', group='헤르메스'),
+                 dict(PASSING, page='demo:agent-a/x', group='헤르메스'),
                  dict(PASSING, page='hermes:x', group='기타'),
                  dict(PASSING, page='demo_hermes:agents/y', group='노트')]
         picked = [it['page'] for it in sb_recall.wiki_pick(items)]

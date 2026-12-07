@@ -76,7 +76,7 @@ class HookOutputTests(unittest.TestCase):
                 mock.patch.object(sb_recall, '_bodies', return_value={}), \
                 mock.patch.object(sb_recall, 'recall_log') as log, \
                 mock.patch.object(sb_recall, 'wiki_search', return_value=wiki) as ws, \
-                mock.patch('sys.stdin', io.StringIO(json.dumps({'prompt': prompt, 'session_id': 's1', 'cwd': '/tmp/p'}))), \
+                mock.patch('sys.stdin', io.StringIO(json.dumps({'prompt': prompt, 'session_id': 's1', 'cwd': '/work/demo/p'}))), \
                 mock.patch('sys.stdout', out):
             sb_recall.main()
         text = out.getvalue().strip()
@@ -110,7 +110,7 @@ class HookOutputTests(unittest.TestCase):
             ctx, _, log = self.run_hook(state, '배포 스크립트 고쳐줘 지금 바로', OBS, [])
         self.assertNotIn('위키', ctx)
         self.assertIn('- #7 11-01 p · 관측 제목', ctx)
-        self.assertEqual(log.call_args[0][0]['wiki'], [])
+        self.assertNotIn('wiki', log.call_args[0][0])   # 위키가 없으면 기록 모양도 예전 그대로
         with tempfile.TemporaryDirectory() as state:
             ctx, _, _ = self.run_hook(state, '배포 스크립트 고쳐줘 지금 바로', [], [])
         self.assertEqual(ctx, '')

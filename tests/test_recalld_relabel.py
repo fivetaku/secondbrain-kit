@@ -45,7 +45,8 @@ class Fixture(unittest.TestCase):
             db.executemany('INSERT INTO observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', rows)
             db.commit()
         env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': self.db, 'SB_KO_INDEX': self.index,
-                                      'SB_HOME': str(root / 'sb-home'), 'SB_CLAUDE_MEM_DIR': str(root / 'cm')})
+                                      'SB_HOME': str(root / 'sb-home'), 'SB_CLAUDE_MEM_DIR': str(root / 'cm'),
+                                      'SB_RECALLD_RERANK': '0'})   # 실제 재순위 모델을 Engine 마다 올리지 않는다
         env.start()
         self.addCleanup(env.stop)
 

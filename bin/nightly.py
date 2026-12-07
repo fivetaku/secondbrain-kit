@@ -5,7 +5,8 @@ Stages, in order, each under an sb_run deadline:
   pii         sb_pii_sweep.py --chroma (pii_mask.py 있을 때, 끄기 SB_NIGHTLY_PII=0)  900s
   preflight   sb_health.py ensure — claude-mem 워커·Ollama 기동      180s
   ko-index    sb_fts_ko.py build                                   900s  core
-  automemory  sync_automemory.py --json                            600s  core
+  automemory  sync_automemory.py --json                           1800s  core
+  rules       sb_rules.py --json — feedback 메모리 → rules/<scope>.md  300s
   snapshot    sb_search.py warmup --global --limit 1 --fresh       600s
   filter-index sb_filter.py build — 상태층 조건 색인(새 사실의 파생 연결 포함) 900s
   consolidate consolidate.py run --since-days 7 --json (opt-in)   7200s
@@ -49,7 +50,11 @@ def build_stages(with_consolidate: bool = False) -> List[Stage]:
     py = sys.executable
     stages = [
         Stage('ko-index', [py, str(BIN / 'sb_fts_ko.py'), 'build'], 900),
-        Stage('automemory', [py, str(BIN / 'sync_automemory.py'), '--json'], 600),
+        # 1800초: 자동 메모리 조각 분할이 켜진 첫 동기화는 긴 파일을 한꺼번에 다시 저장한다(기록이 많은 PC에서 저장 1,809건,
+        # 저장 1건 약 0.28초로 약 8분). 600초로는 여유가 1분 남짓이라 기록이 더 많은 PC는 그날 failed 가 된다.
+        Stage('automemory', [py, str(BIN / 'sync_automemory.py'), '--json'], 1800),
+        # 규칙층(rules/<scope>.md)은 자동 메모리에서 다시 만들 수 있는 생성물이라 실패해도 핵심 실패가 아니다.
+        Stage('rules', [py, str(BIN / 'sb_rules.py'), '--json'], 300),
         Stage('snapshot', [py, str(BIN / 'sb_search.py'), 'warmup', '--global',
                            '--limit', '1', '--fresh', '--json'], 600, quiet=True),
         # 상태층 조건 필터의 색인 — 벡터 스냅샷(snapshot 단계)이 갱신된 뒤에 만든다
@@ -63,6 +68,13 @@ def build_stages(with_consolidate: bool = False) -> List[Stage]:
         # 가린다. 이 단계는 Chroma 를 쥔 워커를 강제 종료하므로 반드시 preflight(워커 재기동) 앞에 둔다 —
         # 뒤에 두면 automemory 저장이 연결 거부로 실패한다(실사용에서 5일 연속 실패한 원인).
         stages.insert(0, Stage('pii', [py, str(BIN / 'sb_pii_sweep.py'), '--chroma', '--json'], 900))
+    # 질의 의도 판정기(sb_intent): 한 번 학습해 모델이 있는 PC만 매일 다시 학습한다(새 프롬프트 반영). 실패해도 옛 모델이 남는다.
+    try:
+        import sb_intent
+        if Path(sb_intent.model_path()).is_file():
+            stages.append(Stage('intent', [py, str(BIN / 'sb_intent.py'), 'train'], 900))
+    except Exception:  # noqa: BLE001
+        pass
     if with_consolidate:
         stages.append(Stage('consolidate', [py, str(BIN / 'consolidate.py'), 'run',
                                             '--since-days', os.environ.get('SB_CONS_SINCE_DAYS', '7'),

@@ -45,14 +45,14 @@ class InjectExcludeTests(unittest.TestCase):
         items = [{'id': 1, 'project': 'a'}, {'id': 2, 'project': 'hermes-demo'}]
         with mock.patch.object(sb_recall.sb_config, 'claude_mem_db', return_value='/nonexistent/x.db'):
             out = sb_recall.enrich(items, 'sid')
-        self.assertEqual([it['id'] for it in out], [1])
+        self.assertEqual(out, [])   # DB 를 못 읽으면 거르지 않은 후보는 하나도 내보내지 않는다(fail closed)
 
     def test_unknown_project_dropped_when_db_lookup_fails(self) -> None:
         # 워커 폴백 결과(_rows)는 project 가 없다 — DB 까지 실패하면 출처를 모르므로 주입하지 않는다(fail closed)
         items = [{'id': 1, 'project': 'a'}, {'id': 2}, {'id': 3, 'project': ''}]
         with mock.patch.object(sb_recall.sb_config, 'claude_mem_db', return_value='/nonexistent/x.db'):
             out = sb_recall.enrich(items, 'sid')
-        self.assertEqual([it['id'] for it in out], [1])
+        self.assertEqual(out, [])
 
     def test_id_missing_from_db_is_dropped(self) -> None:
         db = make_db([(1, '2026-11-20T00:00:00Z', 'secondbrain-hub', OLD_MS, '', 'm1')])

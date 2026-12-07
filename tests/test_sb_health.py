@@ -53,6 +53,64 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(line.startswith('⚠ 기록층 점검: '))
         self.assertIn('Ollama 꺼짐 · 벡터 미반영 9건', line)
 
+    def test_capture_failures_lead_the_warning(self) -> None:
+        # 기록이 아예 안 쌓이는 문제는 판 경고 같은 다른 줄에 묻히지 않게 따로 앞세운다
+        line = sb_health.warning_line({'claude-mem-version': {'ok': False, 'msg': '판 범위 밖'},
+                                       'capture': {'ok': False, 'msg': '새 기록 1건'}})
+        self.assertTrue(line.startswith('🚨 기록이 쌓이지 않음: 새 기록 1건'))
+        self.assertIn('그 밖에: 판 범위 밖', line)
+
+    @staticmethod
+    def capture_db(prompts_ms, obs_ms):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE user_prompts (created_at_epoch INTEGER)')
+        db.execute('CREATE TABLE observations (created_at_epoch INTEGER)')
+        db.executemany('INSERT INTO user_prompts VALUES (?)', [(t,) for t in prompts_ms])
+        db.executemany('INSERT INTO observations VALUES (?)', [(t,) for t in obs_ms])
+        return db
+
+    def test_capture_ratio(self) -> None:
+        now = 1_800_000_000_000
+        recent = [now - i * 60_000 for i in range(10)]
+        old = [now - 13 * 3600_000] * 50
+        # 발화 10건에 관측 2건(예전 관측은 창 밖) → 멈춤
+        r = sb_health.check_capture(self.capture_db(recent, recent[:2] + old), now_ms=now)
+        self.assertFalse(r['ok'])
+        self.assertIn('발화 10건에 새 기록 2건', r['msg'])
+        self.assertTrue(sb_health.check_capture(self.capture_db(recent, recent * 3), now_ms=now)['ok'])
+        self.assertTrue(sb_health.check_capture(self.capture_db(recent[:5], []), now_ms=now)['ok'])   # 발화가 적으면 판정 안 함
+        import sqlite3
+        self.assertTrue(sb_health.check_capture(sqlite3.connect(':memory:'), now_ms=now)['ok'])   # 표 없음
+
+    def test_observer_failures(self) -> None:
+        cm = self.home / 'cm'
+        cm.mkdir()
+        with patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(cm)}):
+            self.assertTrue(sb_health.check_observer()['ok'])   # 파일 없음
+            (cm / 'observer-health.json').write_text(json.dumps(
+                {'consecutiveFailures': 5, 'lastErrorKind': 'rate_limit'}), encoding='utf-8')
+            r = sb_health.check_observer()
+            self.assertFalse(r['ok'])
+            self.assertIn('연속 실패 5회(rate_limit)', r['msg'])
+            (cm / 'observer-health.json').write_text(json.dumps({'consecutiveFailures': 0}), encoding='utf-8')
+            self.assertTrue(sb_health.check_observer()['ok'])
+
+    def test_capture_marker_stale_or_active(self) -> None:
+        cm = self.home / 'cm'
+        cm.mkdir()
+        marker = cm / 'CAPTURE_BROKEN'
+        marker.write_text('worker could not be launched', encoding='utf-8')
+        ms = int(marker.stat().st_mtime * 1000)
+        with patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(cm)}):
+            r = sb_health.check_capture_marker(self.capture_db([], [ms - 1000]))
+            self.assertFalse(r['ok'])   # 표식 뒤로 새 관측 없음
+            r = sb_health.check_capture_marker(self.capture_db([], [ms + 1000]))
+            self.assertTrue(r['ok'])
+            self.assertTrue(r['stale'])
+            marker.unlink()
+            self.assertEqual(sb_health.check_capture_marker(self.capture_db([], [])), {'ok': True})
+
     def test_spool_reports_only_new_expirations(self) -> None:
         cm = self.home / 'cm'
         (cm / 'state' / 'hook-spool' / 'expired').mkdir(parents=True)
@@ -65,11 +123,309 @@ class HealthTests(unittest.TestCase):
         self.assertFalse(first['ok'])
         self.assertTrue(again['ok'])
 
+    def cm(self) -> Path:
+        cm = self.home / 'cm'
+        cm.mkdir(exist_ok=True)
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(cm)})
+        env.start()
+        self.addCleanup(env.stop)
+        return cm
+
+    def test_chroma_pending_missing_normal_and_backlog(self) -> None:
+        cm = self.cm()
+        r = sb_health.check_chroma_pending()
+        self.assertTrue(r['ok'])
+        self.assertEqual(r['skipped'], 'no sync state')
+        state = cm / 'chroma-sync-state.json'
+        state.write_text(json.dumps({'a': {'observations': 3, 'pending': {'observations': [1, 2], 'prompts': [5]}},
+                                     'b': {'observations': 1}, 'odd': 7}), encoding='utf-8')
+        r = sb_health.check_chroma_pending()
+        self.assertTrue(r['ok'])
+        self.assertEqual((r['pending'], r['kinds']), (3, {'observations': 2, 'prompts': 1}))
+        state.write_text(json.dumps({'a': {'pending': {'observations': list(range(150))}},
+                                     'b': {'pending': {'summaries': list(range(60))}}}), encoding='utf-8')
+        r = sb_health.check_chroma_pending()
+        self.assertFalse(r['ok'])
+        self.assertIsNone(r['fix'])   # 원인 해소 + 워커 재시작이 필요 — 자동 복구 대상이 아니다
+        self.assertIn('Chroma 대기 210건', sb_health.warning_line({'chroma-pending': r}))
+        state.write_text('{broken', encoding='utf-8')
+        r = sb_health.check_chroma_pending()
+        self.assertFalse(r['ok'])
+        self.assertIn('판독 실패', r['msg'])
+
+    def test_chroma_log_counts_recent_tagged_lines_only(self) -> None:
+        cm = self.cm()
+        from datetime import datetime
+        now = datetime(2026, 10, 30, 12, 0, 0)
+        r = sb_health.check_chroma_log(now)
+        self.assertTrue(r['ok'])
+        self.assertEqual(r['skipped'], 'no logs')
+        logs = cm / 'logs'
+        logs.mkdir()
+        err = '[{}.123] [ERROR] [CHROMA_SYNC] circuit breaker open, skipping write\n'
+        # 어제 장애 30줄(이미 끝난 장애) + 오늘 훅 줄(명령 문자열에 같은 문구) + INFO 줄 — 모두 등급에 안 들어간다
+        (logs / 'claude-mem-2026-10-29.log').write_text(err.format('2026-10-29 09:00:00') * 30, encoding='utf-8')
+        today = logs / 'claude-mem-2026-10-30.log'
+        today.write_text('[2026-10-30 11:00:00.000] [INFO ] [HOOK  ] → PostToolUse: Bash(grep "prewarm failed")\n'
+                         '[2026-10-30 11:00:01.000] [ERROR] [HOOK  ] Chroma search failed in command text\n'
+                         '[2026-10-30 11:00:02.000] [INFO ] [CHROMA_SYNC] Chroma search failed (info only)\n'
+                         + err.format('2026-10-30 05:00:00'), encoding='utf-8')
+        r = sb_health.check_chroma_log(now)
+        self.assertTrue(r['ok'])
+        self.assertEqual((r['recent'], r['total_2d'], r['last']), (0, 31, '2026-10-30 05:00:00'))
+        with today.open('a', encoding='utf-8') as f:
+            f.write(err.format('2026-10-30 10:30:00') * 15)
+            f.write('[2026-10-30 10:31:00.000] [WARN ] [CHROMA_MCP] prewarm failed: spawn error\n' * 5)
+        r = sb_health.check_chroma_log(now)
+        self.assertFalse(r['ok'])
+        self.assertEqual(r['recent'], 20)
+        self.assertIsNone(r['fix'])
+        self.assertIn('최근 6시간 20건', r['msg'])
+
+    def test_chroma_log_counts_ollama_batch_add_failures(self) -> None:
+        # Ollama 가 꺼졌을 때 워커가 남기는 실제 줄 모양. 예전 패턴으로는 하루 수백 줄이 0건으로 보였다.
+        cm = self.cm()
+        from datetime import datetime
+        (cm / 'logs').mkdir()
+        line = ('[2026-10-30 11:00:00.000] [ERROR] [CHROMA_SYNC] Batch add failed — watermark will not advance for '
+                'this batch {collection=cm__claude-mem, batchSize=6} chroma-mcp tool "chroma_add_documents" returned '
+                "error: Failed to add documents to collection 'cm__claude-mem': Failed to connect to Ollama. Please "
+                'check that Ollama is downloaded, running and accessible.\n')
+        (cm / 'logs' / 'claude-mem-2026-10-30.log').write_text(
+            line * 19 + '[2026-10-30 11:01:00.000] [WARN ] [CHROMA_MCP] Failed to connect to Ollama\n',
+            encoding='utf-8')
+        r = sb_health.check_chroma_log(datetime(2026, 10, 30, 12, 0, 0))
+        self.assertFalse(r['ok'])
+        self.assertEqual(r['recent'], 20)   # 한 줄에 두 문구가 함께 있어도 한 번만 센다
+
+    def test_restart_worker_respects_test_env(self) -> None:
+        with patch.object(sb_health.subprocess, 'run') as run:
+            self.assertEqual(sb_health.restart_worker(wait=0), 'fail')
+        run.assert_not_called()
+
+    def test_claude_mem_version_out_of_range_is_warning_only(self) -> None:
+        import sb_claude_mem
+        with patch.object(sb_claude_mem, 'installed_version', return_value='13.39.0'):
+            r = sb_health.check_claude_mem_version()
+        self.assertFalse(r['ok'])
+        self.assertIsNone(r['fix'])   # 고치기 없음 — 경고만
+        self.assertIn('13.39.0', sb_health.warning_line({'claude-mem-version': r}))
+        with patch.object(sb_claude_mem, 'installed_version', return_value=sb_claude_mem.RECOMMENDED):
+            self.assertTrue(sb_health.check_claude_mem_version()['ok'])
+        with patch.object(sb_claude_mem, 'installed_version', return_value=None):
+            self.assertTrue(sb_health.check_claude_mem_version()['ok'])   # 미설치는 다른 점검(worker)이 잡는다
+
+    def test_session_start_warns_once_per_claude_mem_version(self) -> None:
+        # 이슈 #12: 범위 밖 판이라는 경고가 매 세션 떴다 — 판이 바뀐 뒤 첫 세션에만 띄운다
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('sc_version_notice', str(BIN.parent / 'hooks' / 'session_context.py'))
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+
+        def session(version):
+            r = {'claude-mem-version': {'ok': False, 'version': version, 'msg': 'claude-mem %s 범위 밖' % version},
+                 'nightly': {'ok': False, 'msg': '야간 배치 실패'}}
+            sc._quiet_seen_version(r, {})
+            return sb_health.warning_line(r)
+
+        # 사람이 보지 않는 세션(관찰기·예약 실행 claude -p)에는 판 경고를 넣지 않고, 본 것으로 치지도 않는다
+        for env in ({'CLAUDE_MEM_INTERNAL': '1'}, {'CLAUDE_CODE_ENTRYPOINT': 'sdk-cli'}):
+            with patch.dict(os.environ, env):
+                line = session('17.0.2')
+            self.assertNotIn('17.0.2', line)
+            self.assertIn('야간 배치 실패', line)
+        with patch.dict(os.environ):
+            for key in ('CLAUDE_MEM_INTERNAL', 'SB_RECALL', 'CLAUDE_CODE_ENTRYPOINT'):
+                os.environ.pop(key, None)
+            self.assertIn('17.0.2', session('17.0.2'))
+            second = session('17.0.2')
+            self.assertNotIn('17.0.2', second)
+            self.assertIn('야간 배치 실패', second)   # 다른 경고는 그대로 뜬다
+            self.assertIn('17.1.0', session('17.1.0'))   # 판이 바뀌면 다시 한 번
+
+    def restart_with(self, pids, up: bool = True):
+        """재시작 전후 /api/health pid 를 pids 순서로 돌려주며 restart_worker 를 부른다."""
+        root = self.home / 'plugin'
+        (root / 'scripts').mkdir(parents=True, exist_ok=True)
+        (root / 'scripts' / 'bun-runner.js').write_text('', encoding='utf-8')
+        with patch.dict(os.environ, {'SB_WORKER_AUTOSTART': '1'}), \
+                patch.object(sb_health, 'plugin_root', return_value=root), \
+                patch.object(sb_health.shutil, 'which', return_value='node'), \
+                patch.object(sb_health, '_wait_worker', return_value=up), \
+                patch.object(sb_health, 'ensure_worker', return_value=up), \
+                patch.object(sb_health, 'worker_pid', side_effect=pids), \
+                patch.object(sb_health.subprocess, 'run') as run:
+            os.environ.pop('SB_MEM_BASE_URL', None)
+            return sb_health.restart_worker(wait=0), run, root
+
+    def test_restart_worker_uses_claude_mem_restart_command(self) -> None:
+        result, run, root = self.restart_with([100, 200])
+        self.assertEqual(result, 'ok')   # pid 가 바뀌었다 — 새 워커가 기동 백필을 돈다
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[0], 'node')
+        self.assertEqual(cmd[-2:], [str(root / 'scripts' / 'worker-service.cjs'), 'restart'])
+
+    def test_restart_worker_noop_when_pid_unchanged(self) -> None:
+        # restart 가 아무것도 안 했는데 원래 워커가 응답하면 ok 가 아니다
+        self.assertEqual(self.restart_with([100, 100])[0], 'noop')
+        self.assertEqual(self.restart_with([100, None])[0], 'noop')   # pid 를 못 읽으면 바뀐 걸 확인 못 한다
+        self.assertEqual(self.restart_with([None, 300])[0], 'ok')
+        self.assertEqual(self.restart_with([100], up=False)[0], 'fail')
+
+    def test_worker_pid_reads_health_pid(self) -> None:
+        class Resp:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self.body
+
+        with patch.object(sb_health.urllib.request, 'urlopen', return_value=Resp(b'{"status":"ok","pid":4321}')):
+            self.assertEqual(sb_health.worker_pid(), 4321)
+        with patch.object(sb_health.urllib.request, 'urlopen', return_value=Resp(b'{"status":"ok"}')):
+            self.assertIsNone(sb_health.worker_pid())
+        with patch.object(sb_health.urllib.request, 'urlopen', side_effect=urllib.error.URLError('down')):
+            self.assertIsNone(sb_health.worker_pid())
+
+    def test_run_checks_includes_chroma_items(self) -> None:
+        self.cm()
+        with patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': str(self.home / 'none.db'), 'SB_HEALTH_OLLAMA': '0'}):
+            r = sb_health.run_checks(services=False, recall=False)
+        self.assertTrue(r['chroma-pending']['ok'])
+        self.assertTrue(r['chroma-log']['ok'])
+
     def test_ensure_worker_respects_test_env(self) -> None:
         with patch.object(sb_health, 'worker_up', return_value=False), \
                 patch.object(sb_health.subprocess, 'run') as run:
             self.assertFalse(sb_health.ensure_worker(wait=0))
         run.assert_not_called()
+
+
+class ChromaOwnerTests(unittest.TestCase):
+    """2026-11-09 포트 전환 때 옛 워커가 Chroma 쓰기 잠금을 쥔 채 남아 새 워커를 이틀간 막았다."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix='sb-owner-test-')
+        self.addCleanup(tmp.cleanup)
+        self.cm = Path(tmp.name)
+        (self.cm / 'chroma').mkdir()
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DIR': str(self.cm)})
+        env.start()
+        self.addCleanup(env.stop)
+        from datetime import datetime, timezone
+        self.now = datetime(2026, 11, 16, 1, 0, 0, tzinfo=timezone.utc)
+
+    def write(self, lock_pid: int, worker_pid: int, started: str = '2026-11-16T00:00:00.000Z') -> None:
+        (self.cm / 'chroma' / '.claude-mem-chroma-writer.lock').write_text(json.dumps({'pid': lock_pid}), encoding='utf-8')
+        (self.cm / 'worker.pid').write_text(json.dumps({'pid': worker_pid, 'port': 37761, 'startedAt': started}),
+                                            encoding='utf-8')
+
+    def check(self, cmdlines):
+        with patch.object(sb_health, '_proc_cmdline', side_effect=lambda pid: cmdlines.get(pid)):
+            return sb_health.check_chroma_owner(self.now)
+
+    def test_no_files_or_same_pid_is_ok(self) -> None:
+        self.assertEqual(self.check({})['skipped'], 'no lock or worker.pid')
+        self.write(10, 10)
+        self.assertTrue(self.check({})['ok'])
+
+    def test_orphan_worker_holding_lock_is_flagged(self) -> None:
+        self.write(47616, 46140)
+        w = 'bun.exe worker-service.cjs --daemon'
+        r = self.check({47616: w, 46140: w})
+        self.assertFalse(r['ok'])
+        self.assertEqual((r['fix'], r['lock_pid']), ('chroma-owner', 47616))
+
+    def test_dead_or_foreign_lock_holder_and_fresh_worker_are_not_flagged(self) -> None:
+        w = 'bun.exe worker-service.cjs --daemon'
+        self.write(47616, 46140)
+        self.assertTrue(self.check({46140: w})['ok'])                       # 낡은 잠금 — 워커가 스스로 지운다
+        self.assertTrue(self.check({47616: 'notepad.exe', 46140: w})['ok'])  # PID 재사용
+        self.write(47616, 46140, started='2026-11-16T00:58:00.000Z')         # 막 뜬 워커(재시작 중 전환기)
+        self.assertTrue(self.check({47616: w, 46140: w})['ok'])
+
+    def test_kill_rechecks_worker_before_killing(self) -> None:
+        with patch.object(sb_health, '_proc_cmdline', return_value='notepad.exe'), \
+                patch.object(sb_health.subprocess, 'run') as run:
+            self.assertFalse(sb_health.kill_orphan_worker(123))
+        run.assert_not_called()
+
+
+class VectorBackfillTests(unittest.TestCase):
+    """벡터 미반영은 워커 시작 때만 백필된다 — 서비스가 떠 있으면 --fix 가 하루 1회 워커를 재시작한다."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix='sb-backfill-test-')
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / 'logs').mkdir()
+        (self.home / 'logs' / 'nightly.log').write_text('', encoding='utf-8')   # installed_home() 표식
+        env = patch.dict(os.environ, {'SB_HOME': str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('SB_HEALTH_NO_WRITE', None)
+        self.addCleanup(patch.stopall)
+        self.restart = patch.object(sb_health, 'restart_worker', return_value='ok').start()
+        patch.object(sb_health, 'ensure_worker', return_value=True).start()
+        patch.object(sb_health, 'worker_up', return_value=True).start()
+        patch.object(sb_health, 'uses_ollama', return_value=False).start()
+        self.state = self.home / 'logs' / 'worker-restart.json'
+
+    @staticmethod
+    def backlog(worker_ok: bool = True) -> dict:
+        return {'worker': {'ok': worker_ok}, 'vector': {'ok': False, 'missing': 120, 'fix': 'worker'}}
+
+    def test_live_worker_restarted_once_per_day(self) -> None:
+        self.assertIn('vector-backfill:ok', sb_health.fix(self.backlog()))
+        self.assertIn('vector-backfill:cooldown', sb_health.fix(self.backlog()))
+        self.assertEqual(self.restart.call_count, 1)
+        self.assertEqual(json.loads(self.state.read_text(encoding='utf-8'))['date'], date.today().isoformat())
+        self.state.write_text(json.dumps({'date': (date.today() - timedelta(days=1)).isoformat()}), encoding='utf-8')
+        self.assertIn('vector-backfill:ok', sb_health.fix(self.backlog()))   # 다음 날엔 다시 한 번
+        self.assertEqual(self.restart.call_count, 2)
+
+    def test_failed_restart_still_uses_the_days_chance(self) -> None:
+        self.restart.return_value = 'fail'
+        self.assertIn('vector-backfill:fail', sb_health.fix(self.backlog()))
+        self.assertIn('vector-backfill:cooldown', sb_health.fix(self.backlog()))
+        self.assertEqual(self.restart.call_count, 1)
+
+    def test_noop_restart_recorded_not_ok(self) -> None:
+        self.restart.return_value = 'noop'   # 재시작 전후 pid 가 같다 — 원래 워커가 응답했을 뿐
+        self.assertIn('vector-backfill:noop', sb_health.fix(self.backlog()))
+        state = json.loads(self.state.read_text(encoding='utf-8'))
+        self.assertEqual((state['date'], state['result']), (date.today().isoformat(), 'noop'))
+        self.assertIn('vector-backfill:cooldown', sb_health.fix(self.backlog()))
+        self.assertEqual(self.restart.call_count, 1)
+
+    def test_no_restart_when_not_needed_or_useless(self) -> None:
+        def tags(done):
+            return [d for d in done if d.startswith('vector-backfill')]
+        self.assertEqual(tags(sb_health.fix(self.backlog(worker_ok=False))), [])   # 꺼져 있던 워커는 기동이 백필한다
+        with patch.object(sb_health, 'uses_ollama', return_value=True), \
+                patch.object(sb_health, 'ensure_ollama', return_value=False), \
+                patch.object(sb_health, 'ollama_up', return_value=False):
+            self.assertEqual(tags(sb_health.fix(self.backlog())), [])   # 임베딩 서버가 아직 꺼져 있으면 무의미
+        ok = {'worker': {'ok': True}, 'vector': {'ok': True, 'missing': 3}, 'ko-index': {'ok': False, 'fix': None}}
+        self.assertEqual(tags(sb_health.fix(ok)), [])
+        self.restart.assert_not_called()
+        self.assertFalse(self.state.exists())   # 하루 1회 기회를 쓰지 않았다
+
+    def test_ollama_started_now_then_restart_backfills(self) -> None:
+        with patch.object(sb_health, 'uses_ollama', return_value=True), \
+                patch.object(sb_health, 'ensure_ollama', return_value=True), \
+                patch.object(sb_health, 'ollama_up', return_value=True):
+            backlog = self.backlog()
+            backlog['vector']['fix'] = 'ollama'
+            done = sb_health.fix(backlog)
+        self.assertEqual(done, ['ollama:ok', 'vector-backfill:ok'])
+        self.restart.assert_called_once()
 
 
 class RecallSelfTestTests(unittest.TestCase):
@@ -104,6 +460,49 @@ class RecallSelfTestTests(unittest.TestCase):
                 bad = sb_health.check_recall(con)
         self.assertFalse(bad['ok'])
         self.assertIn('#10', bad['msg'])
+
+    def test_one_timeout_is_retried_not_reported(self) -> None:
+        import io
+        import sb_recalld
+        con = self.db([(10, 'work', '거래처 단가 계약 회신 정리 완료', 1_000_000)])
+        ok = io.BytesIO(json.dumps({'items': [{'id': 10}]}).encode('utf-8'))
+        with patch.object(sb_recalld, 'is_up', return_value=True),                 patch.object(sb_recalld, 'superseded_ids', return_value=set()),                 patch.object(sb_health.urllib.request, 'urlopen', side_effect=[TimeoutError('timed out'), ok]):
+            r = sb_health.check_recall(con)
+        self.assertTrue(r['ok'])
+        self.assertTrue(r['slow'])
+
+    def test_two_timeouts_fail(self) -> None:
+        import sb_recalld
+        con = self.db([(10, 'work', '거래처 단가 계약 회신 정리 완료', 1_000_000)])
+        with patch.object(sb_recalld, 'is_up', return_value=True),                 patch.object(sb_recalld, 'superseded_ids', return_value=set()),                 patch.object(sb_health.urllib.request, 'urlopen', side_effect=TimeoutError('timed out')):
+            r = sb_health.check_recall(con)
+        self.assertFalse(r['ok'])
+        self.assertEqual(r['fix'], 'recalld')
+
+    def test_reranker_load_failure_is_reported(self) -> None:
+        import io
+        import sb_recalld
+
+        def health(body):
+            return io.BytesIO(json.dumps(body).encode('utf-8'))
+
+        with patch.dict(os.environ, {'SB_RECALLD_RERANK': '1', 'SB_RECALLD_HYBRID': '1'}), \
+                patch.object(sb_recalld, 'is_up', return_value=True):
+            with patch.object(sb_health.urllib.request, 'urlopen',
+                              return_value=health({'reranker': False, 'reranker_error': 'No module named sentence_transformers'})):
+                bad = sb_health.check_reranker()
+            with patch.object(sb_health.urllib.request, 'urlopen', return_value=health({'reranker': False, 'reranker_error': None})):
+                loading = sb_health.check_reranker()
+            with patch.object(sb_health.urllib.request, 'urlopen', return_value=health({'reranker': True, 'reranker_error': None})):
+                good = sb_health.check_reranker()
+        self.assertFalse(bad['ok'])
+        self.assertIn('재순위기', bad['msg'])
+        self.assertTrue(loading['ok'])   # 적재 중은 판정하지 않는다
+        self.assertTrue(good['ok'])
+        with patch.dict(os.environ, {'SB_RECALLD_RERANK': '0'}):
+            self.assertEqual(sb_health.check_reranker().get('skipped'), 'rerank off by setting')
+        with patch.object(sb_recalld, 'is_up', return_value=False):
+            self.assertTrue(sb_health.check_reranker()['ok'])
 
     def test_usage_counts_recent_events_only(self) -> None:
         with tempfile.TemporaryDirectory() as home:
