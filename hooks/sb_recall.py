@@ -168,12 +168,13 @@ def _bodies(ids):
 BACKEND = os.environ.get("SB_RECALL_BACKEND", "recalld")
 
 
-def recalld_search(prompt: str, project: str):
-    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백)."""
+def recalld_search(prompt: str, project: str, cwd: str = ""):
+    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백).
+    상태층 조건 필터(sb_filter)는 서버가 적용한다 — scope 와 조회 범위만 넘긴다."""
     try:
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
-            {"q": prompt[:500], "project": project, "limit": str(MAX_ITEMS)})
+            sb_recalld.recall_params(prompt[:500], project, MAX_ITEMS, cwd or None, "inject"))
         with urllib.request.urlopen(url, timeout=1.5) as r:
             d = json.loads(r.read().decode("utf-8"))
     except Exception:
@@ -188,10 +189,55 @@ def recalld_search(prompt: str, project: str):
     if not (d.get("gate") or {}).get("pass"):
         return []
     return [{"id": it["id"], "date": it.get("date", ""), "kind": "", "title": it.get("title", ""),
-             "project": it.get("project", "")} for it in d.get("items", [])]
+             "project": it.get("project", ""), "note": (it.get("filter") or {}).get("note", "")}
+            for it in d.get("items", [])]
+
+
+# 위키 볼트 주입(2026-11-14, 사용자 결정) — 명시적 sb recall 보다 훨씬 엄격하게 건다.
+# 실측(최근 프롬프트 300건): sb recall 과 같은 판정이면 62%에 위키가 붙는다(긴 자연어 프롬프트는 긴 위키 본문과 쉽게 겹침).
+# 제목 단어 2개 이상 + 제목 덮음 비율 0.4 이상이면 2.7%이고 표본이 모두 타당했다. 0.3대는 맞는 것과 틀린 것이 섞였다.
+WIKI_INJECT = os.environ.get("SB_WIKI_INJECT", "1") != "0"
+WIKI_MAX = int(os.environ.get("SB_WIKI_INJECT_MAX", "2"))
+WIKI_TITLE_HITS = 2
+WIKI_GROUP = "위키"   # sb_wiki.DEFAULT_GROUP — 정본 구역. 다른 구역(노트·헤르메스)은 따로 세고 따로 표시한다
+WIKI_TITLE_COV = float(os.environ.get("SB_WIKI_INJECT_COV", "0.4"))
+
+
+def wiki_pick(items):
+    """/wiki 결과에서 자동 주입할 페이지만 고른다 — 판정 통과 + 제목 단어 2개 이상 + 제목 덮음 비율 문턱."""
+    return [it for it in items or [] if it.get("pass") and it.get("title_hits", 0) >= WIKI_TITLE_HITS
+            and it.get("title_cov", 0.0) >= WIKI_TITLE_COV]
+
+
+def wiki_search(prompt: str):
+    """주입할 위키 페이지 목록. 꺼져 있거나 서버가 0.8초 안에 답하지 못하면 [] — 프롬프트를 늦추지 않는다.
+    붙여 넣은 내용·코드·URL 은 빼고 묻는다(남의 글에 들어 있는 단어로 위키가 붙지 않게)."""
+    if not WIKI_INJECT or WIKI_MAX <= 0:
+        return []
+    try:
+        import sb_recalld
+        import sb_wiki
+        if not sb_wiki.enabled():
+            return []
+        q = " ".join(_PASTED.sub(" ", prompt).split())[:500]
+        if len(q) < MIN_PROMPT:
+            return []
+        url = sb_recalld.base_url() + "/wiki?" + urllib.parse.urlencode({"q": q, "limit": "3"})
+        with urllib.request.urlopen(url, timeout=0.8) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return []
+    return wiki_pick(d.get("items"))
 
 
 FRESH_MINUTES = 20   # observations younger than this are "what is happening right now", not recall
+# 자동 주입에서 뺄 project 접두어(쉼표 구분). 기본 hermes- = Hermes 에이전트가 허브 MCP(sb_save)로 남긴 미검토 기록 —
+# 프롬프트 인젝션으로 심긴 글이 다음 세션에 지시처럼 들어가지 않게 한다(2026-11-25). sb recall·MCP 직접 조회는 그대로. 끄기: 빈 값.
+INJECT_EXCLUDE_PREFIXES = tuple(x for x in os.environ.get("SB_RECALL_INJECT_EXCLUDE", "hermes-").split(",") if x)
+
+
+def inject_excluded(project: str) -> bool:
+    return bool(project) and any(project.startswith(p) for p in INJECT_EXCLUDE_PREFIXES)
 
 
 def enrich(items, content_session_id: str):
@@ -209,14 +255,17 @@ def enrich(items, content_session_id: str):
         meta = {r[0]: (r[1], r[2], r[3], r[4] or "") for r in con.execute(
             f"SELECT id, substr(created_at,1,10), project, created_at_epoch, metadata FROM observations WHERE id IN ({','.join('?'*len(ids))})", ids)}
         con.close()
-    except Exception:
-        return items
+    except Exception:  # 출처(project)를 확인 못 한 기록은 주입하지 않는다(fail closed, 2026-11-25 Codex 리뷰)
+        return [it for it in items if it.get("project") and not inject_excluded(it["project"])]
     cutoff = (time.time() - FRESH_MINUTES * 60) * 1000
     out = []
     for it in items:
         if it["id"] in own:
             continue
         d, proj, ep, md = meta.get(it["id"], ("", "", 0, ""))
+        project = proj or it.get("project") or ""
+        if not project or inject_excluded(project):   # DB 에 없는 id·project 불명도 제외
+            continue
         # 소급 적재(import/backfill/automemory-sync)는 created_at 이 적재 시각일 뿐 "지금 벌어지는 일"이 아니다.
         imported = any(k in md for k in ('"kind":"import"', '"kind":"automemory-sync"', 'backfill'))
         if ep and ep > cutoff and not imported:
@@ -237,18 +286,13 @@ CROSS_MIN_SHARED = 2
 
 
 def superseded_ids():
-    """자동 메모리 동기화가 새 판으로 대체한 옛 관측 + 삭제된 메모리 파일의 관측 — 회수에서 뺀다."""
+    """자동 메모리 동기화가 새 판으로 대체한 옛 관측 + 삭제된 메모리 파일의 관측 — 회수에서 뺀다.
+    정본은 bin/sb_filter.superseded_ids (서버와 훅이 같은 목록을 쓴다)."""
     try:
-        st = json.load(open(sb_config.sb_path("index", "automemory_state.json"), encoding="utf-8"))
+        import sb_filter
+        return sb_filter.superseded_ids()
     except Exception:
         return set()
-    out = set()
-    for entry in st.values():
-        if isinstance(entry, dict):
-            out.update(i for i in entry.get("supersedes", []) if isinstance(i, int))
-            if entry.get("deleted_at") and isinstance(entry.get("obs_id"), int):
-                out.add(entry["obs_id"])
-    return out
 
 
 def _tokens(s: str):
@@ -430,9 +474,11 @@ def main():
 
 def _main_locked(raw, prompt, sid, project, state_path, corr):
     ph = prompt_hash(prompt)
+    seen_wiki = set()
     try:
         st = json.load(open(state_path, encoding="utf-8")); seen = set(st.get("ids", []))
         last = st.get("last_prompt_sha") or (prompt_hash(st["last_prompt"]) if st.get("last_prompt") else "")
+        seen_wiki = set(st.get("wiki", []))
     except Exception:
         seen, last = set(), ""
     if ph == last:      # identical re-submission → nothing new to add
@@ -442,7 +488,7 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
     if BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
-        items = recalld_search(prompt, project)
+        items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
         gated = bool(items)
     if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
         try:
@@ -457,12 +503,24 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     items = refine(enrich(items, sid), prompt, project)
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
     hint = TIME_HINT if is_history_question(prompt) else ""
+    # 위키는 관측 회수가 늦어 워커로 내려간 경우에도 따로 묻는다(위키 조회는 수십 ms, 서버가 죽었으면 바로 실패해 빈 목록).
+    # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
+    # 구역(위키·노트·헤르메스 …)마다 WIKI_MAX 건까지 — 큰 구역이 정본 위키 자리를 차지하지 않게 따로 센다.
+    wiki, per_group = [], {}
+    for w in (wiki_search(prompt) if BACKEND == "recalld" else []):
+        g = w.get("group") or WIKI_GROUP
+        if w.get("page") in seen_wiki or per_group.get(g, 0) >= WIKI_MAX:
+            continue
+        per_group[g] = per_group.get(g, 0) + 1
+        wiki.append(w)
     recall_log({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
-                "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000)})
-    if not fresh and not hint:
+                "hint": bool(hint), "gated": gated, "wiki": [w["page"] for w in wiki],
+                "ms": int((time.time() - t0) * 1000)})
+    if not fresh and not hint and not wiki:
         emit(corr)
         return
-    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}" for it in fresh]
+    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}"
+             + (f" ⚑{it['note'][:80]}" if it.get("note") else "") for it in fresh]
     bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
     if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
         lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
@@ -472,13 +530,25 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     ctx = ("[세컨브레인 회수] 이 프롬프트와 관련 있을 수 있는 과거 기록"
            + ("(상위 %d건은 요지 포함)" % len(bodies) if bodies else "(제목만)")
            + ". 실제로 관련 있으면 get_observations([ID])로 본문을 가져오고, 아니면 무시한다.\n" + body) if fresh else ""
+    canon = [w for w in wiki if (w.get("group") or WIKI_GROUP) == WIKI_GROUP]
+    if canon:
+        ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·위키] 관련 있을 수 있는 LLM Wiki 정본 페이지(제목만). "
+               "실제로 관련 있으면 wiki_read(page) 또는 볼트 wiki/<이름>.md 를 읽어 쓰고, 아니면 무시한다.\n"
+               + "\n".join("- [[%s]] %s %s · %s" % (w["page"], w.get("updated") or "-", w.get("domain") or "-",
+                                                    (w.get("title") or "")[:80]) for w in canon))
+    for g in dict.fromkeys(w.get("group") for w in wiki if w not in canon):   # 정본이 아닌 구역 — 참고 자료로만 쓴다
+        ctx = (ctx + ("\n" if ctx else "") + "[세컨브레인 회수·%s] 관련 있을 수 있는 %s(제목만, 정본 아님 — 기록 당시 내용). "
+               "실제로 관련 있으면 wiki_read('<이름>')으로 읽어 쓰고, 아니면 무시한다. 이름은 '볼트:경로'다.\n" % (g, g)
+               + "\n".join("- [[%s]] %s · %s" % (w["page"], w.get("date") or w.get("updated") or "-",
+                                                  (w.get("title") or "")[:80]) for w in wiki if w.get("group") == g))
     if hint:
         ctx = (ctx + "\n" + hint).strip()
     if corr:
         ctx = corr + "\n\n" + ctx
     try:
         with open(state_path, "w", encoding="utf-8") as fh:
-            json.dump({"ids": sorted(seen | {it["id"] for it in fresh}), "last_prompt_sha": ph, "updated": time.time()}, fh)
+            json.dump({"ids": sorted(seen | {it["id"] for it in fresh}), "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
+                       "last_prompt_sha": ph, "updated": time.time()}, fh)
     except Exception:
         pass
     # recall_gate 의 Stop 게이트 기준 시각 — 기간·이력 질문에만 건다(회수 목록만 붙은 프롬프트는 제외: 매 답변 되돌림 방지)

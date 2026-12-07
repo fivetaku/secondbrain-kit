@@ -7,6 +7,7 @@ Stages, in order, each under an sb_run deadline:
   ko-index    sb_fts_ko.py build                                   900s  core
   automemory  sync_automemory.py --json                            600s  core
   snapshot    sb_search.py warmup --global --limit 1 --fresh       600s
+  filter-index sb_filter.py build — 상태층 조건 색인(새 사실의 파생 연결 포함) 900s
   consolidate consolidate.py run --since-days 7 --json (opt-in)   7200s
   health      sb_health.py --quiet — 결과를 logs/health.json 에 남김  300s
 
@@ -51,6 +52,8 @@ def build_stages(with_consolidate: bool = False) -> List[Stage]:
         Stage('automemory', [py, str(BIN / 'sync_automemory.py'), '--json'], 600),
         Stage('snapshot', [py, str(BIN / 'sb_search.py'), 'warmup', '--global',
                            '--limit', '1', '--fresh', '--json'], 600, quiet=True),
+        # 상태층 조건 필터의 색인 — 벡터 스냅샷(snapshot 단계)이 갱신된 뒤에 만든다
+        Stage('filter-index', [py, str(BIN / 'sb_filter.py'), 'build'], 900, quiet=True),
     ]
     # 동기화(automemory)가 워커에 저장하므로, 워커·Ollama 가 꺼져 있으면 먼저 띄운다.
     stages.insert(0, Stage('preflight', [py, str(BIN / 'sb_health.py'), 'ensure'], 180))

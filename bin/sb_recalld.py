@@ -12,6 +12,7 @@
 
   GET /health                         {"ok":true,"max_id":…}
   GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass"}}
+  GET /wiki?q=…&limit=3               {"enabled":bool, "items":[…], "gate":{…}} — 위키 볼트(sb_wiki, 설정 있을 때만)
 
   python bin/sb_recalld.py serve [--port 37791] [--idle-hours 6]
   python bin/sb_recalld.py ensure     # 떠 있지 않으면 백그라운드로 띄운다
@@ -33,6 +34,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sb_config  # noqa: E402
+import sb_filter  # noqa: E402
+import sb_wiki  # noqa: E402
 
 PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
 DB = ''
@@ -293,11 +296,12 @@ class Engine:
         sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
         return conn.execute(sql, [*params, limit]).fetchall()
 
-    def recall(self, query, project, limit):
+    def recall(self, query, project, limit, scope=None, allowed=None, purpose='recall'):
         self.sync()
         toks = self.nouns(query)
         if not toks:
-            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}, 'tokens': []}
+            return {'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}, 'tokens': [],
+                    'filter': {'status': 'ok', 'dropped': 0, 'by_reason': {}, 'annotated': 0}}
         match = ' OR '.join('"' + t.replace('"', '""') + '"' for t in toks)
         width = max(limit * 2, CANDIDATES) if HYBRID else limit * 2
         with closing(self.ko.open_index(create=False)) as conn:
@@ -318,8 +322,25 @@ class Engine:
         def keep(r):
             m = meta.get(r[0], {})
             return not (m.get('live') and m.get('epoch', 0) > cutoff) and r[0] not in dead
-        rows = [r for r in rows if keep(r)][:limit]
-        judge = next((r for r in lexical if keep(r)), None)
+        # 상태층 조건 필터(sb_filter): 조회 범위·대체 메모리·신선도·scope 정책·사실 연결을 한 곳에서 판정한다.
+        # 필터가 예외를 내면 예전 조건(keep)만으로 내려간다 — 단 조회 범위가 걸린 요청은 열어 주지 않는다.
+        notes, fmeta = {}, {'status': 'degraded', 'dropped': 0, 'by_reason': {}, 'annotated': 0}
+        try:
+            ctx = sb_filter.Ctx(purpose=purpose, scope_id=scope or None, project=project or None,
+                                allowed_scopes=allowed)
+            res = sb_filter.apply([r[0] for r in rows], meta, ctx, dead, limit=limit)
+            by_row = {r[0]: r for r in rows}
+            rows = [by_row[i] for i in res.kept][:limit]
+            passed = set(sb_filter.apply([r[0] for r in lexical], meta, ctx, dead, log=False).kept)
+            judge = next((r for r in lexical if r[0] in passed), None)   # 판정은 키워드 순서 그대로
+            notes, fmeta = res.notes, res.meta()
+        except Exception as exc:  # noqa: BLE001
+            fmeta['error'] = str(exc)[:200]
+            if allowed is not None:
+                rows, judge = [], None
+            else:
+                rows = [r for r in rows if keep(r)][:limit]
+                judge = next((r for r in lexical if keep(r)), None)
         matched, cov, rare = 0, 0.0, 0
         counted = [t for t in toks if t not in TASK_WORDS]   # 판정은 주제 단어로만(검색에는 모두 씀)
         if judge and counted:
@@ -333,9 +354,13 @@ class Engine:
         items = []
         for oid, score, proj, _body in rows:
             m = meta.get(oid, {})
-            items.append({'id': oid, 'score': round(-score, 3), 'project': proj or m.get('project', ''),
-                          'title': m.get('title', ''), 'date': m.get('date', '')})
-        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks}
+            item = {'id': oid, 'score': round(-score, 3), 'project': proj or m.get('project', ''),
+                    'title': m.get('title', ''), 'date': m.get('date', '')}
+            if oid in notes:
+                item['filter'] = notes[oid]
+            items.append(item)
+        return {'items': items, 'gate': {'matched': matched, 'coverage': round(cov, 2), 'pass': gate}, 'tokens': toks,
+                'filter': fmeta}
 
     def _hybrid(self, query, lexical):
         """키워드 후보 + 벡터 후보 → 점수 결합 → 재순위 섞기. 벡터가 아직 없거나 실패하면 None(키워드 순서 유지)."""
@@ -367,31 +392,24 @@ class Engine:
         con = sqlite3.connect('file:%s?mode=ro' % Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).as_posix(), uri=True, timeout=2)
         out = {}
         with closing(con):
-            q = ('SELECT id, project, title, created_at, metadata, created_at_epoch FROM observations WHERE id IN (%s)'
-                 % ','.join('?' * len(ids)))
-            for oid, proj, title, created, md, epoch in con.execute(q, ids):
+            q = ('SELECT id, project, title, created_at, metadata, created_at_epoch, %s FROM observations WHERE id IN (%s)'
+                 % ('%s', ','.join('?' * len(ids))))
+            try:
+                found = con.execute(q % 'type', ids).fetchall()
+            except sqlite3.OperationalError:   # type 열이 없는 옛 스키마 — 유형 정책만 건너뛴다
+                found = con.execute(q % 'NULL', ids).fetchall()
+            for oid, proj, title, created, md, epoch, otype in found:
                 sd = re.search(r'"session_date":"(\d{4}-\d{2}-\d{2})"', md or '')
                 td = re.match(r'\[(\d{4}-\d{2}-\d{2})', title or '')
                 imported = any(k in (md or '') for k in ('"kind":"import"', '"kind":"automemory-sync"', 'backfill'))
-                out[oid] = {'project': proj, 'title': title or '', 'epoch': epoch or 0, 'live': not imported,
+                out[oid] = {'project': proj, 'title': title or '', 'epoch': epoch or 0, 'live': not imported, 'type': otype,
                             'date': (sd or td).group(1) if (sd or td) else (created or '')[:10]}
         return out
 
 
 def superseded_ids():
-    """automemory_state.json 의 supersedes(옛 판) + 삭제된 메모리 파일의 관측 id."""
-    try:
-        with open(sb_config.sb_path('index', 'automemory_state.json'), encoding='utf-8') as f:
-            st = json.load(f)
-    except (OSError, ValueError):
-        return set()
-    out = set()
-    for entry in st.values():
-        if isinstance(entry, dict):
-            out.update(i for i in entry.get('supersedes', []) if isinstance(i, int))
-            if entry.get('deleted_at') and isinstance(entry.get('obs_id'), int):
-                out.add(entry['obs_id'])
-    return out
+    """automemory_state.json 의 supersedes(옛 판) + 삭제된 메모리 파일의 관측 id. 정본은 sb_filter.superseded_ids."""
+    return sb_filter.superseded_ids()
 
 
 def serve(port, idle_hours):
@@ -430,9 +448,22 @@ def serve(port, idle_hours):
                     q = (qs.get('q') or [''])[0][:500]
                     project = (qs.get('project') or [''])[0]
                     limit = max(1, min(20, int((qs.get('limit') or ['5'])[0])))
-                    return self._send(200, dict(engine.recall(q, project, limit), db=DB))
+                    scope = (qs.get('scope') or [''])[0]
+                    allowed = [s for s in (qs.get('allowed') or [''])[0].split(',') if s.strip()] if 'allowed' in qs else None
+                    purpose = (qs.get('purpose') or ['recall'])[0]
+                    if purpose not in ('inject', 'recall', 'context'):
+                        purpose = 'recall'
+                    return self._send(200, dict(engine.recall(q, project, limit, scope, allowed, purpose), db=DB))
                 except Exception as exc:  # noqa: BLE001
                     return self._send(500, {'error': str(exc)[:300]})
+            if url.path == '/wiki':   # 위키 볼트 검색 — 실패해도 회수를 막지 않게 항상 200 으로 돌려준다
+                try:
+                    q = (qs.get('q') or [''])[0][:500]
+                    limit = max(1, min(10, int((qs.get('limit') or ['3'])[0])))
+                    return self._send(200, wiki_search(engine, q, limit))
+                except Exception as exc:  # noqa: BLE001
+                    return self._send(200, {'enabled': True, 'items': [], 'error': str(exc)[:300],
+                                            'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}})
             return self._send(404, {'error': 'not found'})
 
     try:
@@ -477,16 +508,54 @@ def serve(port, idle_hours):
     return 0
 
 
-def query(text, project, limit, as_json, port=None):
+def wiki_search(engine, query, limit):
+    """위키 검색 — 질의 명사는 회수와 같은 방식으로 뽑고, 판정 문턱·흔한 단어 목록도 같은 것을 쓴다."""
+    if not sb_wiki.enabled():
+        return {'enabled': False, 'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}}
+    sb_wiki.ensure_current()
+    return sb_wiki.search(engine.nouns(query), limit, TASK_WORDS, gate_pass)
+
+
+def wiki_section(text, limit=3, port=None, timeout=2.0):
+    """sb recall 에 붙일 위키 결과. 꺼져 있거나 서버가 제때 답하지 못하면 None(조용히 생략)."""
+    if os.environ.get('SB_WIKI', '1') == '0' or not sb_wiki.enabled():
+        return None
+    try:
+        url = base_url(port) + '/wiki?' + urllib.parse.urlencode({'q': text, 'limit': str(limit)})
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def recall_params(text, project, limit, cwd=None, purpose='recall'):
+    """/recall 질의 인자. scope 는 cwd 를 sb_scope 로 푼 값, 조회 범위는 SB_ALLOWED_SCOPES(없으면 제한 없음)."""
+    params = {'q': text, 'project': project, 'limit': str(limit), 'purpose': purpose}
+    if cwd:
+        try:
+            import sb_scope
+            params['scope'] = sb_scope.resolve_scope_id(cwd)[0]
+        except Exception:  # noqa: BLE001 — scope 를 못 풀면 project 이름만으로 판정한다
+            pass
+    allowed = sb_filter.allowed_scopes_env()
+    if allowed is not None:
+        params['allowed'] = ','.join(allowed)
+    return params
+
+
+def query(text, project, limit, as_json, port=None, wiki=True):
     """sb recall — 상주 서버로 0.1초대 조회(없으면 띄우고 최대 15초 기다린다)."""
     if not ensure_running(port):
         deadline = time.time() + 15
         while time.time() < deadline and not is_up(port):
             time.sleep(0.5)
-    url = base_url(port) + '/recall?' + urllib.parse.urlencode({'q': text, 'project': project, 'limit': str(limit)})
+    url = base_url(port) + '/recall?' + urllib.parse.urlencode(recall_params(text, project, limit, os.getcwd() if project else None))
     with urllib.request.urlopen(url, timeout=10) as r:
         d = json.loads(r.read().decode('utf-8'))
+    w = wiki_section(text, port=port) if wiki else None
     if as_json:
+        if w is not None:
+            d['wiki'] = w
         print(json.dumps(d, ensure_ascii=False))
         return 0
     g = d['gate']
@@ -497,7 +566,17 @@ def query(text, project, limit, as_json, port=None):
     items = sorted(d['items'], key=lambda it: (bool(project) and it.get('project') == project, it.get('date') or ''),
                    reverse=True)
     for it in items:
-        print('- #%d %s %s · %s' % (it['id'], it['date'], it['project'], it['title'][:110]))
+        note = (it.get('filter') or {}).get('note')
+        print('- #%d %s %s · %s%s' % (it['id'], it['date'], it['project'], it['title'][:110], ' ⚑' + note if note else ''))
+    f = d.get('filter') or {}
+    if f.get('dropped') or f.get('status') == 'degraded':
+        print('[필터] 상태=%s 제외 %d건 %s' % (f.get('status'), f.get('dropped', 0), f.get('by_reason') or ''))
+    witems = (w or {}).get('items') or []
+    for grp in sb_wiki.groups(witems):   # 구역([위키]·[노트]·…)마다 판정을 통과한 것만 — 없으면 구역 자체를 내지 않는다
+        lines = sb_wiki.format_lines(witems, 3, grp)
+        if lines:
+            print(sb_wiki.header(grp, len(lines)))
+            print('\n'.join(lines))
     return 0
 
 
@@ -509,12 +588,13 @@ def main():
     ap.add_argument('--global', dest='glob', action='store_true')
     ap.add_argument('--limit', type=int, default=8)
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--no-wiki', dest='no_wiki', action='store_true', help='위키 볼트 결과를 붙이지 않는다')
     ap.add_argument('--port', type=int, default=PORT)
     ap.add_argument('--idle-hours', type=float, default=float(os.environ.get('SB_RECALLD_IDLE_HOURS', '6')))
     a = ap.parse_args()
     if a.cmd == 'query':
         project = '' if a.glob else (a.project or os.path.basename(os.path.normpath(os.getcwd())))
-        return query(a.text, project, a.limit, a.json, a.port)
+        return query(a.text, project, a.limit, a.json, a.port, wiki=not a.no_wiki)
     if a.cmd == 'stop':
         try:
             urllib.request.urlopen(base_url(a.port) + '/shutdown', timeout=3).read()

@@ -103,8 +103,34 @@ BEGIN
     WHERE NOT EXISTS (SELECT 1 FROM state_verification v WHERE v.id = NEW.verification_id
                       AND v.candidate_id = NEW.candidate_id AND v.result = 'confirmed');
 END;
+-- 사실 ↔ 관측 연결(상태층 조건 필터 sb_filter 의 근거). 추정 연결은 여기 두지 않는다 — 생성물인
+-- index/filter_index.sqlite 에만 있다. invalidates(관측을 무효로 만든다)는 사람이 명시한 것만 받는다.
+CREATE TABLE IF NOT EXISTS state_link (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state_id INTEGER NOT NULL REFERENCES state(id),
+    scope_id TEXT NOT NULL,
+    obs_id INTEGER NOT NULL,
+    relation TEXT NOT NULL CHECK (relation IN ('invalidates','evidence')),
+    origin TEXT NOT NULL CHECK (origin IN ('explicit','verification')),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(state_id, obs_id, relation)
+);
+CREATE INDEX IF NOT EXISTS state_link_obs_idx ON state_link(obs_id);
+CREATE TRIGGER IF NOT EXISTS state_link_invalidates_explicit
+BEFORE INSERT ON state_link WHEN NEW.relation = 'invalidates' AND NEW.origin IS NOT 'explicit'
+BEGIN
+    SELECT RAISE(ABORT, 'invalidates links must be explicit');
+END;
+CREATE TRIGGER IF NOT EXISTS state_link_scope_state
+BEFORE INSERT ON state_link
+BEGIN
+    SELECT RAISE(ABORT, 'link scope mismatch with state')
+    WHERE (SELECT scope_id FROM state WHERE id = NEW.state_id) IS NOT NEW.scope_id;
+END;
 """
 EXTRA_TABLES = ('state_candidate', 'state_verification', 'state_acceptance')
+LINK_RELATIONS = ('invalidates', 'evidence')
 
 
 class StateError(Exception):
@@ -606,6 +632,51 @@ def accept(candidate_id: int, expected_version: int, db_path: Optional[str] = No
 
 
 # ---------------------------------------------------------------------------
+# link — 사실과 관측을 사람이 명시해 잇는다 (상태층 조건 필터의 근거)
+# ---------------------------------------------------------------------------
+def link(state_id: int, obs_ids: List[int], relation: str, note: Optional[str] = None,
+         db_path: Optional[str] = None) -> Dict[str, Any]:
+    if relation not in LINK_RELATIONS:
+        raise StateError('invalid', 'relation must be one of %s' % (LINK_RELATIONS,))
+    if not obs_ids or any(type(i) is not int or i <= 0 for i in obs_ids):
+        raise StateError('invalid', 'obs ids must be positive integers')
+    with closing(_claude_mem_ro()) as mem:
+        found = {r[0] for r in mem.execute('SELECT id FROM observations WHERE id IN (%s)'
+                                           % ','.join('?' * len(obs_ids)), obs_ids)}
+    missing = [i for i in obs_ids if i not in found]
+    if missing:
+        raise StateError('invalid', 'observations not found: %s' % missing, missing=missing)
+    with closing(write_connect(db_path)) as db:
+        if 'state_link' not in tables(db):
+            raise StateError('schema_missing', 'state_link table missing (run `sb state migrate`; '
+                             'operational migration needs approval)', missing=['state_link'])
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT id, scope_id, fact_key FROM state WHERE id=?', (state_id,)).fetchone()
+            if not row:
+                raise StateError('invalid', 'state %s not found' % state_id)
+            created = 0
+            for obs_id in dict.fromkeys(obs_ids):
+                created += db.execute(
+                    'INSERT OR IGNORE INTO state_link(state_id, scope_id, obs_id, relation, origin, note, created_at) '
+                    "VALUES (?,?,?,?,'explicit',?,?)", (state_id, row['scope_id'], obs_id, relation, note, utc_now())).rowcount
+            db.execute('COMMIT')
+        except StateError:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        except sqlite3.OperationalError as exc:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            if _busy(exc):
+                raise StateError('busy', 'database busy: ' + str(exc))
+            raise
+    return {'schema_version': SCHEMA_VERSION, 'status': 'ok', 'state_id': state_id, 'fact_key': row['fact_key'],
+            'relation': relation, 'created': created, 'already': len(set(obs_ids)) - created,
+            'next': 'sb filter build'}
+
+
+# ---------------------------------------------------------------------------
 # read-only queries
 # ---------------------------------------------------------------------------
 
@@ -691,6 +762,9 @@ def main(argv: List[str]) -> int:
     a.add_argument('--allow-older', action='store_true', help='explicitly allow an older observed_at to replace the head')
     for name in ('head', 'history'):
         q = sub.add_parser(name); q.add_argument('--scope', required=True); q.add_argument('--fact-key')
+    k = sub.add_parser('link', help='사실과 관측을 잇는다(invalidates: 이 사실이 그 관측을 무효로 만든다)')
+    k.add_argument('--state', type=int, required=True); k.add_argument('--obs', required=True, help='관측 id, 쉼표 구분')
+    k.add_argument('--relation', required=True, choices=LINK_RELATIONS); k.add_argument('--note')
     m = sub.add_parser('migrate'); m.add_argument('--db', dest='mdb', required=True)
     m.add_argument('--allow-operational', action='store_true')
     ns = ap.parse_args(argv)
@@ -704,6 +778,8 @@ def main(argv: List[str]) -> int:
             out = accept(ns.candidate, ns.expected_version, ns.db, ns.memory_kind, ns.allow_older)
         elif ns.cmd in ('head', 'history'):
             out = query(ns.cmd, ns.scope, ns.fact_key, ns.db)
+        elif ns.cmd == 'link':
+            out = link(ns.state, [int(x) for x in ns.obs.split(',') if x.strip()], ns.relation, ns.note, ns.db)
         else:
             out = migrate(ns.mdb, ns.allow_operational)
     except StateError as exc:
@@ -714,6 +790,16 @@ def main(argv: List[str]) -> int:
                           'message': str(exc)}, ensure_ascii=False))
         return EXIT['invalid']
     print(json.dumps(out, ensure_ascii=False))
+    if (ns.cmd in ('accept', 'link') and out.get('status') == 'ok' and not ns.db and not os.environ.get('SB_STATE_DB')
+            and os.environ.get('SB_FILTER_AUTOBUILD') != '0'):
+        # 운영 상태층이 바뀌었으면 조건 색인(sb_filter)을 뒤에서 다시 만든다 — 새 사실의 연결이 다음 회수부터 반영된다.
+        try:
+            import subprocess
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / 'sb_filter.py'), 'build'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            pass   # 색인 갱신 실패는 채택 결과에 영향을 주지 않는다(야간 배치가 다시 만든다)
     if out.get('status') == 'unavailable':
         return EXIT['unavailable']
     return 0

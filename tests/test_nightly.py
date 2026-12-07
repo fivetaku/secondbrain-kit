@@ -55,6 +55,7 @@ class NightlyTests(unittest.TestCase):
         stages = {'ko_index': ok(str(self.markers / 'ko')),
                   'automemory': ok(str(self.markers / 'auto')),
                   'snapshot': ok(str(self.markers / 'snap')),
+                  'filter_index': ok(str(self.markers / 'filter')),
                   'consolidate': ok(str(self.markers / 'cons'))}
         stages.update(changes)
         self.override(**stages)
@@ -149,11 +150,12 @@ class NightlyTests(unittest.TestCase):
         lines = self.stdout.splitlines()
         self.assertEqual([line.split()[0] for line in lines],
                          ['stage=preflight', 'stage=ko-index', 'stage=automemory', 'stage=snapshot',
-                          'stage=consolidate', 'stage=health'])
+                          'stage=filter-index', 'stage=consolidate', 'stage=health'])
         self.assertIn('timeout=180 core=False', lines[0])
         self.assertIn('timeout=900 core=True', lines[1])
         self.assertIn('timeout=600 core=False', lines[3])
-        self.assertIn('timeout=7200 core=False', lines[4])
+        self.assertIn('timeout=900 core=False', lines[4])
+        self.assertIn('timeout=7200 core=False', lines[5])
         self.assertFalse(self.home.exists())
 
     def test_default_stage_commands(self) -> None:

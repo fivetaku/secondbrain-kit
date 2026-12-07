@@ -379,7 +379,8 @@ def _lexical(query: str, scope: Scope, limit: int, db_path: Optional[str]) -> Tu
 
 
 def _search(query: str, scope: Scope, limit: int, use_rerank: bool, decay_rate: float,
-            db_path: Optional[str], chroma_path: Optional[str], no_vector: bool) -> Dict[str, Any]:
+            db_path: Optional[str], chroma_path: Optional[str], no_vector: bool,
+            filter_ctx: Any = None) -> Dict[str, Any]:
     started = time.perf_counter()
     projects = _projects(scope)
     if limit < 0 or not math.isfinite(decay_rate) or decay_rate < 0:
@@ -391,6 +392,27 @@ def _search(query: str, scope: Scope, limit: int, use_rerank: bool, decay_rate: 
     scores = rrf([list(ranking) for ranking in ranks])
     items = hydrate(list(scores), db_path)
     items = {key: item for key, item in items.items() if not projects or item['project'] in projects}
+    # 상태층 조건 필터(sb_filter). 조회 범위(SB_ALLOWED_SCOPES)가 걸려 있으면 호출자가 ctx 를 안 줘도 적용한다.
+    notes: Dict[int, Dict[str, Any]] = {}
+    demoted: set = set()
+    filter_meta = None
+    try:
+        import sb_filter
+        if filter_ctx is None and sb_filter.allowed_scopes_env() is not None:
+            filter_ctx = sb_filter.Ctx(purpose='search', allowed_scopes=sb_filter.allowed_scopes_env())
+        if filter_ctx is not None:
+            facts = {key: {'project': item['project'], 'epoch': _epoch(item), 'type': item.get('type')}
+                     for key, item in items.items()}
+            # 대체된 자동 메모리 제외는 이 경로가 원래 하지 않던 일이라 필터를 켰을 때만 한다.
+            outcome = sb_filter.apply(list(items), facts, filter_ctx,
+                                      dead=None if sb_filter.mode() == 'on' else set())
+            items = {key: items[key] for key in outcome.kept}
+            notes, filter_meta = outcome.notes, outcome.meta()
+            demoted = {key for key, note in notes.items() if note.get('verdict') == 'demoted'}
+    except Exception as exc:  # noqa: BLE001 — 필터 실패가 검색을 막지 않는다. 단 조회 범위가 걸렸으면 닫는다.
+        filter_meta = {'status': 'degraded', 'error': str(exc)[:200]}
+        if filter_ctx is not None and getattr(filter_ctx, 'allowed_scopes', None) is not None:
+            items = {}
     if decay_rate > 0:
         originals = hydrate([source_id for item in items.values() for source_id in _source_ids(item)], db_path)
         now = int(time.time() * 1000)
@@ -411,6 +433,9 @@ def _search(query: str, scope: Scope, limit: int, use_rerank: bool, decay_rate: 
             reranked = True
         except Exception as exc:  # Optional offline model boundary; retain fused ranking.
             rerank_error = str(exc)
+    if demoted:
+        # 내보낼 limit 개를 먼저 고른 뒤 그 안에서만 뒤로 내린다(안정 정렬) — 강등이 결과 밖으로 밀어내지 않게
+        ordered = sorted(ordered[:limit], key=lambda obs_id: obs_id in demoted)
     results = []
     for obs_id in ordered[:limit]:
         item = items[obs_id]
@@ -422,12 +447,16 @@ def _search(query: str, scope: Scope, limit: int, use_rerank: bool, decay_rate: 
                   'snippet': (item['narrative'] or '')[:200], 'kind': kind}
         if kind == 'consolidation':
             result['derived_from'] = _source_ids(item)
+        if obs_id in notes:
+            result['filter'] = notes[obs_id]
         results.append(result)
     meta = {'vector_ok': vector_meta['ok'], 'vector_error': vector_meta['error'],
             'snapshot': vector_meta.get('snapshot'),
             'fts_backend': backend, 'took_ms': (time.perf_counter() - started) * 1000}
     if use_rerank:
         meta.update(rerank_ok=reranked, rerank_error=rerank_error)
+    if filter_meta is not None:
+        meta['filter'] = filter_meta
     return {'query': query, 'scope': asdict(scope), 'results': results, 'meta': meta}
 
 
@@ -584,6 +613,7 @@ def main(argv: List[str] = None) -> int:
     parser.add_argument('--decay', type=float, default=0.0)
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--no-vector', action='store_true')
+    parser.add_argument('--no-filter', action='store_true', help='상태층 조건 필터(sb_filter)를 끄고 비교')
     snapshots = parser.add_mutually_exclusive_group()
     snapshots.add_argument('--fresh', action='store_true', help='Force a Chroma snapshot copy even when the source generation is unchanged')
     snapshots.add_argument('--no-snapshot', action='store_true', help='Query original Chroma directly (concurrent worker access risk)')
@@ -616,7 +646,15 @@ def main(argv: List[str] = None) -> int:
         else Scope('project', [args.project if args.project is not None else Path.cwd().name]))
     token = _snapshot_options.set((args.fresh, args.no_snapshot))
     try:
-        result = _search(args.query, scope, args.limit, args.rerank, args.decay, None, None, args.no_vector)
+        filter_ctx = None
+        if not args.no_filter:
+            import sb_filter
+            from sb_scope import resolve_scope_id
+            own = scope.mode == 'project' and args.project is None      # 기본(현재 폴더)일 때만 scope 를 안다
+            filter_ctx = sb_filter.Ctx(purpose='search', scope_id=resolve_scope_id(os.getcwd())[0] if own else None,
+                                       project=scope.projects[0] if scope.mode == 'project' else None,
+                                       allowed_scopes=sb_filter.allowed_scopes_env())
+        result = _search(args.query, scope, args.limit, args.rerank, args.decay, None, None, args.no_vector, filter_ctx)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print('sb_search: ' + str(exc), file=sys.stderr)
         return 1
@@ -627,7 +665,9 @@ def main(argv: List[str] = None) -> int:
     else:
         print('순위  점수     출처          프로젝트  날짜        제목')
         for rank, item in enumerate(result['results'], 1):
-            fields = [','.join(item['sources']), item['project'], str(item['created_at'] or '')[:10], item['title'] or '']
+            note = (item.get('filter') or {}).get('note')
+            fields = [','.join(item['sources']), item['project'], str(item['created_at'] or '')[:10],
+                      (item['title'] or '') + (' ⚑' + note if note else '')]
             print(f"{rank:>4}  {item['score']:.3f}  " + '  '.join(' '.join(str(field).split()) for field in fields))
         if result['meta']['vector_error'] and not args.no_vector:
             print('vector: ' + result['meta']['vector_error'], file=sys.stderr)

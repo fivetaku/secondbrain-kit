@@ -42,6 +42,7 @@ VECTOR_WARN = int(os.environ.get('SB_HEALTH_VECTOR_WARN', '30'))     # 이 수�
 KO_WARN = int(os.environ.get('SB_HEALTH_KO_WARN', '50'))
 NIGHTLY_MAX_AGE_DAYS = int(os.environ.get('SB_HEALTH_NIGHTLY_DAYS', '1'))
 DECISION_WARN = int(os.environ.get('SB_HEALTH_DECISION_WARN', '3'))
+OBSIDIAN_MAX_AGE_DAYS = int(os.environ.get('SB_HEALTH_OBSIDIAN_DAYS', '2'))
 
 
 def _get(url: str, timeout: float = 2.0) -> Optional[int]:
@@ -337,6 +338,21 @@ def check_recall(db) -> Dict[str, Any]:
             'fix': None if ok else 'ko'}
 
 
+def check_wiki():
+    """위키 볼트 색인(sb_wiki) — config/wiki.json 이 있을 때만 점검한다. 색인이 없거나 비면 경고(`sb wiki build`)."""
+    try:
+        import sb_wiki
+        st = sb_wiki.status()
+    except Exception as e:  # noqa: BLE001
+        return {'ok': False, 'msg': '위키 색인 점검 실패: {}'.format(e)[:120]}
+    if not st.get('enabled'):
+        return None
+    ok = st.get('documents', 0) > 0 and not st.get('error')
+    return {'ok': ok, 'documents': st.get('documents', 0), 'last_build': st.get('last_build'),
+            'vaults': [v['name'] for v in st.get('vaults', [])],
+            'msg': '' if ok else '위키 색인 비어 있음 — `sb wiki build`'}
+
+
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
@@ -398,6 +414,9 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
             out['ollama'] = {'ok': o, 'msg': '' if o else 'Ollama 꺼짐(벡터 저장 중단)', 'fix': None if o else 'ollama'}
     out['nightly'] = check_nightly()
     out['automemory'] = check_automemory()
+    wiki = check_wiki()
+    if wiki is not None:
+        out['wiki'] = wiki
     try:
         with closing(_ro(sb_config.claude_mem_db())) as db:
             ids = [r[0] for r in db.execute('SELECT id FROM observations')]
@@ -409,11 +428,64 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
     except sqlite3.Error as e:
         out['db'] = {'ok': False, 'msg': 'claude-mem DB 읽기 실패: {}'.format(e)[:120]}
     out['spool'] = check_spool(prev)
+    hub = check_hub()
+    if hub is not None:
+        out['hub'] = hub
+    obs = check_obsidian()
+    if obs is not None:
+        out['obsidian'] = obs
     out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]
     out['ok'] = not problems
     out['problems'] = problems
     return out
+
+
+def check_obsidian() -> Optional[Dict[str, Any]]:
+    """옵시디언 볼트 점검 결과 — secondbrain-hub 의 ops/obsidian_health.py 가 쓴 파일만 읽는다(볼트를 직접 훑지 않는다)."""
+    p = Path(sb_config.sb_path('logs', 'obsidian_health.json'))
+    if not p.is_file():
+        return None
+    try:
+        s = json.loads(p.read_text(encoding='utf-8'))
+        age = (date.today() - date.fromisoformat(s.get('date'))).days
+    except (OSError, ValueError, TypeError):
+        return {'ok': False, 'msg': '옵시디언 점검 기록 읽기 실패'}
+    probs = [str(x) for x in (s.get('problems') or [])]
+    msg = []
+    if probs:
+        msg.append('옵시디언 ' + ', '.join(probs[:3]) + (' 외 {}건'.format(len(probs) - 3) if len(probs) > 3 else ''))
+    if age > OBSIDIAN_MAX_AGE_DAYS:
+        msg.append('옵시디언 점검 {}일째 미실행'.format(age))
+    return {'ok': not msg, 'age_days': age, 'status': s.get('status'), 'msg': ' · '.join(msg),
+            'summary': s.get('summary') or ''}
+
+
+def check_hub() -> Optional[Dict[str, Any]]:
+    """secondbrain-hub(허브 게이트웨이) 상태 — ~/.secondbrain/config/hub.json 이 있을 때만 점검한다."""
+    cfg = Path(sb_config.sb_path('config', 'hub.json'))
+    if not cfg.is_file():
+        return None
+    try:
+        conf = json.loads(cfg.read_text())
+        import urllib.request
+        with urllib.request.urlopen(conf['health_url'], timeout=5) as r:
+            h = json.loads(r.read().decode())
+    except Exception as e:  # noqa: BLE001
+        return {'ok': False, 'msg': '허브 게이트웨이 응답 없음: {}'.format(e)[:120]}
+    now = time.time()
+    devs = h.get('devices', {})
+    active = [d for d, v in devs.items() if not v.get('revoked') and v.get('last_seen') and now - v['last_seen'] < 86400]
+    backup_age = None
+    bdir = conf.get('backup_dir')
+    if bdir and Path(bdir).is_dir():
+        snaps = sorted(Path(bdir).glob('nightly-*/claude-mem.db'))
+        if snaps:
+            backup_age = (now - snaps[-1].stat().st_mtime) / 3600
+    ok = bool(h.get('worker', {}).get('ok')) and (backup_age is None or backup_age < 30)
+    msg = '' if ok else ('허브 worker 중계 실패' if not h.get('worker', {}).get('ok') else '허브 백업 {:.0f}시간 지남'.format(backup_age))
+    return {'ok': ok, 'msg': msg, 'devices': len(devs), 'active_24h': len(active),
+            'ingest_24h': h.get('ingest_24h', {}), 'backup_age_h': None if backup_age is None else round(backup_age, 1)}
 
 
 # ---------------------------------------------------------------- 고치기
@@ -533,12 +605,25 @@ def main(argv=None) -> int:
     else:
         line = warning_line(result)
         print(line or '✓ 기록층 정상 (워커·임베딩·야간 배치·메모리 동기화·벡터·색인·회수 자가 시험)')
+        hb = result.get('hub')
+        if isinstance(hb, dict) and hb.get('ok'):
+            ing = hb.get('ingest_24h') or {}
+            print('  허브: 기기 {}대(24h 활동 {}) · 24h 수신 {}/{}건 · 마지막 백업 {}'.format(
+                hb.get('devices'), hb.get('active_24h'), ing.get('accepted', 0), ing.get('total', 0),
+                '{}시간 전'.format(hb['backup_age_h']) if hb.get('backup_age_h') is not None else '없음'))
+        ob = result.get('obsidian')
+        if isinstance(ob, dict) and ob.get('ok') and ob.get('summary'):
+            print('  옵시디언: {}'.format(ob['summary']))
         u = result.get('usage') or {}
         if u.get('injections') or u.get('gate_block') or u.get('gate_pass'):
             print('  회수 활용(최근 {}일): 주입 {}회 · 빈 결과 {}회 · 기간 질문 안내 {}회 · 확인 게이트 차단 {}회/통과 {}회'.format(
                 u['days'], u['injections'], u['empty'], u['history_hints'], u['gate_block'], u['gate_pass']))
         if result.get('fixed'):
             print('  조치: ' + ', '.join(result['fixed']))
+        wk = result.get('wiki')
+        if wk:
+            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(wk['last_build'])) if wk.get('last_build') else '없음'
+            print('  위키 색인: 문서 {}개 · 마지막 갱신 {} · 볼트 {}'.format(wk.get('documents', 0), when, ', '.join(wk.get('vaults') or [])))
     return 0 if result['ok'] else 1
 
 
