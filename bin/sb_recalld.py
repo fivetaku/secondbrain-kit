@@ -412,6 +412,17 @@ def superseded_ids():
     return sb_filter.superseded_ids()
 
 
+LOCAL_HOSTS = ('127.0.0.1', 'localhost')
+
+
+def host_allowed(host, port):
+    """Host 헤더가 127.0.0.1/localhost(포트 생략 또는 이 서버 포트)일 때만 True. 헤더가 없으면(HTTP/1.0 로컬 도구) 허용."""
+    if host is None:
+        return True
+    name, _, p = host.strip().lower().rpartition(':') if ':' in host else (host.strip().lower(), '', '')
+    return name in LOCAL_HOSTS and (not p or p == str(port))
+
+
 def serve(port, idle_hours):
     global DB
     DB = db_path()
@@ -431,6 +442,9 @@ def serve(port, idle_hours):
             self.wfile.write(body)
 
         def do_GET(self):
+            # DNS rebinding 방어: 브라우저가 공격자 도메인으로 이 포트에 붙으면 Host 가 그 도메인이 된다 — 로컬 이름만 받는다.
+            if not host_allowed(self.headers.get('Host'), port):
+                return self._send(403, {'error': 'forbidden host'})
             state['last'] = time.time()
             url = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(url.query)

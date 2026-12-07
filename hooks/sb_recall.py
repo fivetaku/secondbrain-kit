@@ -203,10 +203,24 @@ WIKI_GROUP = "위키"   # sb_wiki.DEFAULT_GROUP — 정본 구역. 다른 구역
 WIKI_TITLE_COV = float(os.environ.get("SB_WIKI_INJECT_COV", "0.4"))
 
 
+# 자동 주입에서 뺄 위키 구역(group)·볼트 이름 조각(쉼표 구분, 대소문자 무시). 에이전트가 남긴 미검토 글이
+# 제목만으로도 다음 세션에 지시처럼 들어가지 않게 — 관측 쪽 INJECT_EXCLUDE_PREFIXES 와 같은 취지. sb recall·wiki_read 는 그대로.
+WIKI_INJECT_EXCLUDE = tuple(x.strip().lower() for x in
+                            os.environ.get("SB_WIKI_INJECT_EXCLUDE", "hermes,헤르메스").split(",") if x.strip())
+
+
+def wiki_inject_excluded(item) -> bool:
+    """구역 이름이나 볼트 이름(page 의 '볼트:' 앞부분)에 제외 조각이 들어 있으면 True. 정본 구역은 볼트 접두어가 없다."""
+    group = str(item.get("group") or "").lower()
+    page = str(item.get("page") or "")
+    vault = page.split(":", 1)[0].lower() if ":" in page else ""
+    return any(x in group or (vault and x in vault) for x in WIKI_INJECT_EXCLUDE)
+
+
 def wiki_pick(items):
-    """/wiki 결과에서 자동 주입할 페이지만 고른다 — 판정 통과 + 제목 단어 2개 이상 + 제목 덮음 비율 문턱."""
+    """/wiki 결과에서 자동 주입할 페이지만 고른다 — 판정 통과 + 제목 단어 2개 이상 + 제목 덮음 비율 문턱, 제외 구역·볼트 빼고."""
     return [it for it in items or [] if it.get("pass") and it.get("title_hits", 0) >= WIKI_TITLE_HITS
-            and it.get("title_cov", 0.0) >= WIKI_TITLE_COV]
+            and it.get("title_cov", 0.0) >= WIKI_TITLE_COV and not wiki_inject_excluded(it)]
 
 
 def wiki_search(prompt: str):
