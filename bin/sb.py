@@ -3,7 +3,7 @@
 
   sb search '<질의>' [--global] [--limit N] [--no-vector]   과거 경위 검색(L0)
   sb search --mode current|next|rules|history [--scope S]    확정 사실·미결·규칙(L1~L3)
-  sb recall '<질의>' [--global] [--json]                     빠른 회수(상주 서버, ~0.3초) + 관련도 판정
+  sb recall '<질의>' [--global] [--json] [--no-wiki]         빠른 회수(상주 서버, ~0.3초) + 관련도 판정 (+ 위키 볼트)
   sb timeline --since YYYY-MM-DD [--until D] [--days N] [--global]  기간별 과거 작업(세션 날짜 기준)
   sb state propose|verify|accept|head|history ...             상태층(사실 채택)
   sb save --title T --text X [--project P]                    기억 1건 저장(claude-mem 관측)
@@ -11,6 +11,9 @@
   sb scope [경로]                                             이 폴더의 scope 확인
   sb prompt-id '<발화 일부>'                                  상태층 검증용 user_prompts.id 찾기
   sb health [--fix] [--json]                                  기록층 건강 점검(워커·Ollama·야간 배치·동기화·벡터)
+  sb filter build|explain <관측id>|stats                      상태층 조건 필터(조건 색인 생성·판정 설명)
+  sb wiki search '<질의>'|build [--full]|status               위키 볼트 읽기 전용 색인(config/wiki.json 있을 때만)
+  sb onto check|build|show <페이지>|stats                    위키 온톨로지(유형·관계) 읽기 전용 검사·그래프 색인
   sb index                                                    한국어 색인 증분 갱신
   sb nightly [--with-consolidate]                             야간 배치 수동 실행
   sb consolidate ...                                          주간 통합 수동 실행
@@ -34,6 +37,7 @@ ROUTES = {
     'automemory': 'sync_automemory.py', 'timeline': 'sb_timeline.py', 'relabel': 'sb_relabel.py', 'pii-sweep': 'sb_pii_sweep.py',
     'health': 'sb_health.py', 'rules': 'sb_rules.py', 'context': 'sb_context.py', 'vault': 'sb_vault.py',
     'setup': 'sb_setup.py', 'sources': 'sb_sources.py', 'meeting': 'sb_meeting.py',
+    'filter': 'sb_filter.py', 'wiki': 'sb_wiki.py', 'onto': 'sb_onto.py',
 }
 
 

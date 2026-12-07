@@ -78,7 +78,7 @@ class RollbackTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             db.execute('DROP VIEW state_acceptance')
         out = sb_state.migrate(str(self.db))
-        self.assertEqual(set(out['created']), {'state_candidate', 'state_verification', 'state_acceptance'})
+        self.assertEqual(set(out['created']), {'state_candidate', 'state_verification', 'state_acceptance', 'state_link'})
         self.assertEqual(sb_state.migrate(str(self.db))['created'], [], 'second migrate is a no-op')
 
     def test_backup_api_copy_is_consistent_and_source_untouched(self):

@@ -142,7 +142,7 @@ class HookMainProjectTest(_FakeHome):
     def test_main_passes_home_key(self):
         seen = {}
 
-        def fake_recalld(prompt, project):
+        def fake_recalld(prompt, project, cwd=''):
             seen['project'] = project
             return []
 
