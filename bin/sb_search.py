@@ -2,6 +2,7 @@
 """Read-only observation search. Run with .venv/bin/python bin/sb_search.py QUERY."""
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -152,6 +153,29 @@ def _clone_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
+COPY_HEADROOM = 1.5   # 전체 복사는 파일 크기의 이 배수만큼 여유가 있을 때만 한다
+
+
+def _copy_sqlite(source: sqlite3.Connection, database: Path, destination: Path) -> None:
+    """chroma.sqlite3 복제. source 가 읽기 트랜잭션(SHARED)을 쥐 채 불러야 한다.
+    롤백 저널(delete·truncate·persist)은 그 잠금이 있는 동안 커밋이 막혀 파일이 일관되므로
+    darwin 은 APFS clonefile(cp -c)로 끝낸다(원본과 블록을 공유해 디스크를 거의 안 쓴다).
+    WAL 이면 커밋된 내용이 본 파일에 없을 수 있고, 클론이 실패하면 sqlite backup 으로 복사한다."""
+    mode = str(source.execute('PRAGMA journal_mode').fetchone()[0]).lower()
+    if sys.platform == 'darwin' and mode in ('delete', 'truncate', 'persist'):
+        try:
+            subprocess.run(['cp', '-c', str(database), str(destination)], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except (OSError, subprocess.SubprocessError):
+            destination.unlink(missing_ok=True)  # 반쯤 만들어진 파일을 치우고 backup 으로.
+    # 클론과 달리 파일 크기만큼 실제로 쓴다. 여유가 모자라면 디스크를 바닥내지 말고 실패한다 — 부르는 쪽은 이전 사본이나 키워드로 간다.
+    if shutil.disk_usage(destination.parent).free < database.stat().st_size * COPY_HEADROOM:
+        raise OSError(errno.ENOSPC, 'not enough free space for a full Chroma copy', str(destination))
+    with closing(sqlite3.connect(str(destination))) as target:
+        source.backup(target)
+
+
 def _snapshot_metadata(snapshot: Path, source: Path, check_mtime: bool = True) -> Optional[Dict[str, Any]]:
     """Reject incomplete metadata and changed snapshot files without copying.
 
@@ -259,8 +283,7 @@ def _vector_snapshot(path: Path, snapshot_path: Optional[str] = None,
             try:
                 staging = temporary / 'new'
                 staging.mkdir()
-                with closing(sqlite3.connect(str(staging / 'chroma.sqlite3'))) as target:
-                    source.backup(target)
+                _copy_sqlite(source, path / 'chroma.sqlite3', staging / 'chroma.sqlite3')
                 for item in path.iterdir():
                     if item.is_dir():
                         _clone_tree(item, staging / item.name)
