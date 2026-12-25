@@ -710,6 +710,41 @@ class VectorRefreshTests(unittest.TestCase):
         v.refresh()
         self.assertEqual(self.copies[-1][0], self.slot_a)   # 다음엔 다시 쉬고 있는 칸으로
 
+    def test_idle_slot_is_removed_only_after_a_successful_swap(self) -> None:
+        v = self.make()
+        v.refresh()
+        self.complete_slot(self.slot_a, time.time())   # 가짜 복사는 폴더를 만들지 않으므로 완성된 칸을 직접 둔다
+        self.fail_copy = True
+        v.refresh()
+        self.assertTrue(self.slot_a.is_dir())          # 갱신이 실패하면 지금 쓰는 칸은 그대로다
+        self.fail_copy = False
+        self.during = lambda: self.complete_slot(self.slot_b, time.time())
+        v.refresh()
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertFalse(self.slot_a.exists())
+        self.assertTrue(self.slot_b.is_dir())
+        self.assertEqual(v.search('q', 3), [(2, 0.9)])
+
+    def test_folder_we_did_not_make_is_left_alone(self) -> None:
+        v = self.make()
+        v.refresh()
+        self.slot_a.mkdir(parents=True)
+        (self.slot_a / 'note.txt').write_text('남의 파일', encoding='utf-8')
+        v.refresh()
+        self.assertEqual(v.slot, self.slot_b)
+        self.assertTrue((self.slot_a / 'note.txt').is_file())
+
+    def test_refresh_result_is_logged(self) -> None:
+        import io
+        v, err = self.make(), io.StringIO()
+        with patch.object(sys, 'stderr', err):
+            v.refresh()
+            self.fail_copy = True
+            v.refresh()
+        ok, failed = err.getvalue().splitlines()
+        self.assertRegex(ok, r'^sb_recalld: vectors refresh ok slot=chroma-recalld took=\d+\.\ds$')
+        self.assertRegex(failed, r'^sb_recalld: vectors refresh failed took=\d+\.\ds OperationalError: database is locked$')
+
     def test_search_during_build_uses_old_collection(self) -> None:
         v = self.make()
         v.refresh()

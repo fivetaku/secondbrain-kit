@@ -256,7 +256,7 @@ class Vectors:
     갱신(2026-11-30): 스냅샷 한 번이 약 14GB·50초라 30분마다 새로 뜨던 것을 하루 1회 조용한 시간대로 줄였다
     (7일간 주입된 기록 중 24시간 안 된 것은 5.8%, 키워드 색인은 2분마다 따로 따라간다).
     새 스냅샷은 쉬고 있는 칸에 self.lock 없이 만들고 다 연 뒤에만 바꿔 끼운다 — 만드는 동안에도 이전 컬렉션으로
-    답하고, 실패하면(원본이 쓰는 중이라 'database is locked' 등) 이전 것을 계속 쓴다."""
+    답하고, 실패하면(원본이 쓰는 중이라 'database is locked' 등) 이전 것을 계속 쓴다. 바꿔 끼운 뒤에는 옛 칸을 치운다."""
 
     def __init__(self):
         self.lock = threading.Lock()       # 질의와 바꿔 끼우기(col·client·stack)
@@ -288,11 +288,13 @@ class Vectors:
     def refresh(self):
         if not self.building.acquire(blocking=False):
             return
+        began = time.time()
         try:
             try:
                 new = self._build()
             except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 이전 컬렉션(없으면 키워드만)으로 간다
                 self.error = str(exc)[:300]
+                sys.stderr.write(f'sb_recalld: vectors refresh failed took={time.time() - began:.1f}s {type(exc).__name__}: {self.error[:120]}\n')
                 self.backoff = min(VEC_RETRY_MAX, self.backoff * 2) if self.backoff else VEC_RETRY_FIRST
                 self.next_retry = time.time() + self.backoff
                 return
@@ -301,8 +303,17 @@ class Vectors:
                 self.stack, self.client, self.col, self.dim, self.slot, self.opened = new
                 self.error, self.backoff, self.next_retry = None, 0.0, 0.0
                 self._close(*old)
+            self._drop_idle()
+            sys.stderr.write(f'sb_recalld: vectors refresh ok slot={Path(self.slot).name} took={time.time() - began:.1f}s\n')
         finally:
             self.building.release()
+
+    def _drop_idle(self):
+        """바꿔 끼운 뒤 쓰지 않는 칸을 치운다. 다음 갱신은 늘 원본에서 새로 뜨고 재시작은 하루가 안 된 최신 칸만 여니 옛 칸은
+        다시 읽히지 않는다. 클론이라도 하루가 지나면 원본과 갈라진 블록(실측 8GB)을 붙잡는다. 우리가 만든 칸(메타 있음)만 지운다."""
+        for slot in self.slots():
+            if slot != self.slot and (slot / 'snapshot_meta.json').is_file():
+                shutil.rmtree(slot, ignore_errors=True)
 
     def _build(self):
         """(stack, client, col, dim, slot, created). 기동 때(벡터 없음) 하루가 안 된 완성 칸이 있으면 복사 없이 연다
