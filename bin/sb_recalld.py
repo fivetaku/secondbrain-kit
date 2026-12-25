@@ -195,6 +195,7 @@ FTS_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get('SB_RECALLD_FTS
 FTS_WAIT = float(os.environ.get('SB_RECALLD_FTS_WAIT', '3'))
 FUSE_NORM = os.environ.get('SB_RECALLD_FUSE_NORM', 'minmax')   # minmax | zero
 LEX_WEIGHT = 0.3           # 점수 결합에서 키워드 몫(나머지는 벡터). 실사용 질의에서 0.2~0.3이 최고였다
+VECTOR_BACKEND = os.environ.get('SB_RECALLD_VECTOR_BACKEND', 'hnsw')   # hnsw(Chroma) | bit(sb_bitvec — 메모리를 적게 쓴다)
 VEC_REFRESH = float(os.environ.get('SB_RECALLD_VEC_REFRESH', '86400'))   # 벡터 스냅샷 갱신 간격(초)
 _start, _end = os.environ.get('SB_RECALLD_VEC_REFRESH_HOURS', '3-6').split('-')
 VEC_REFRESH_HOURS = (int(_start), int(_end))   # 갱신을 시작해도 되는 시각(시작 포함, 끝 제외)
@@ -342,6 +343,10 @@ class Vectors:
         client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
         try:
             col = client.get_collection('cm__claude-mem')
+            bits = self._load_bits(col, path) if VECTOR_BACKEND == 'bit' else None
+            if bits:   # Chroma 는 벡터를 올리기 전에 닫는다
+                self._close(client, None)
+                return stack, bits, bits, bits.dim, slot, created
             col.query(query_texts=['warmup'], n_results=1)   # 모델·HNSW 적재
             try:
                 one = col.get(limit=1, include=['embeddings'])['embeddings']
@@ -353,10 +358,26 @@ class Vectors:
             raise
         return stack, client, col, dim, slot, created
 
+    @staticmethod
+    def _load_bits(col, path):
+        """1비트 색인(sb_bitvec). 만들거나 열지 못하면 None — 지금까지처럼 Chroma 로 찾는다."""
+        bits = None
+        try:
+            import sb_bitvec
+            import sb_intent
+            bits = sb_bitvec.open_snapshot(path, sb_intent.embedder(col))
+            bits.query(query_texts=['warmup'], n_results=1)   # 임베딩 모델 적재 겸 확인
+            return bits
+        except Exception as exc:  # noqa: BLE001
+            Vectors._close(bits, None)
+            sys.stderr.write(f'sb_recalld: bit vectors unavailable, using Chroma: {type(exc).__name__}: {str(exc)[:200]}\n')
+            return None
+
     def health(self, now=None):
         now = time.time() if now is None else now
         on = self.col is not None
         return {'vectors': on, 'vectors_error': self.error,
+                'vectors_backend': getattr(self.col, 'backend', 'hnsw') if on else None,
                 'vectors_age_s': round(now - self.opened, 1) if on else None,
                 'vectors_next_retry_s': round(max(0.0, self.next_retry - now), 1) if self.next_retry else None}
 
@@ -387,7 +408,8 @@ class Vectors:
 
     def search(self, query, n, emb=None):
         self.maybe_refresh()
-        if not self.lock.acquire(blocking=False):
+        # Chroma 가 바쁘면 기다리지 않고 키워드만 쓴다. 1비트 검색은 0.1초 안팎이라 앞 질의가 끝나기를 잠깐 기다린다.
+        if not self.lock.acquire(timeout=1.0 if VECTOR_BACKEND == 'bit' else 0):
             return None
         try:
             if self.col is None:
