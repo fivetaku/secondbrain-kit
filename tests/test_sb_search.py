@@ -1,10 +1,12 @@
 import contextlib
+import errno
 from datetime import datetime, timezone
 import io
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -561,6 +563,91 @@ class SearchTests(unittest.TestCase):
                 patch.object(searcher.subprocess, "run", side_effect=AssertionError("cp must not run")):
             searcher._clone_tree(source, Path(self.temp.name) / "dst2")
         self.assertEqual((Path(self.temp.name) / "dst2" / "sub" / "f.bin").read_bytes(), b"x")
+
+    def _sqlite_source(self, journal_mode: str) -> sqlite3.Connection:
+        self.chroma.mkdir()
+        writer = sqlite3.connect(self.chroma / "chroma.sqlite3")
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=" + journal_mode)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE segments (id TEXT, scope TEXT)")
+        writer.execute("INSERT INTO segments VALUES ('seg', 'VECTOR')")
+        writer.commit()
+        return writer
+
+    def _snapshot_rows(self) -> list[tuple[str, str]]:
+        with contextlib.closing(sqlite3.connect(self.snapshot / "chroma.sqlite3")) as connection:
+            return connection.execute("SELECT id, scope FROM segments").fetchall()
+
+    def test_rollback_journal_sqlite_is_cloned_on_darwin(self) -> None:
+        # 롤백 저널은 읽기 잠금을 쥐 채 cp -c 클론으로 뜨고 backup 은 쓰지 않는다.
+        self._sqlite_source("delete").close()
+        calls, opened = [], []
+        connect = sqlite3.connect
+
+        def clone(args, **kwargs):
+            calls.append(list(args))
+            shutil.copyfile(args[-2], args[-1])
+
+        def spy(database, *args, **kwargs):
+            opened.append(str(database))
+            return connect(database, *args, **kwargs)
+
+        with patch.object(searcher.sys, "platform", "darwin"), \
+                patch.object(searcher.subprocess, "run", side_effect=clone), \
+                patch.object(searcher.sqlite3, "connect", side_effect=spy):
+            with searcher._vector_snapshot(self.chroma):
+                pass
+        self.assertEqual(calls, [["cp", "-c", str(self.chroma / "chroma.sqlite3"), str(calls[0][-1])]])
+        self.assertEqual(Path(calls[0][-1]).name, "chroma.sqlite3")
+        self.assertNotIn(calls[0][-1], opened)  # backup 대상 파일을 열지 않았다
+        self.assertEqual(self._snapshot_rows(), [("seg", "VECTOR")])
+
+    def test_wal_sqlite_uses_backup_so_uncheckpointed_commits_are_kept(self) -> None:
+        # WAL 에만 있는 커밋은 본 파일을 클론하면 빠진다. 그래서 cp 를 부르지 않는다.
+        writer = self._sqlite_source("wal")
+        self.assertTrue((self.chroma / "chroma.sqlite3-wal").stat().st_size > 0)
+        with patch.object(searcher.sys, "platform", "darwin"), \
+                patch.object(searcher.subprocess, "run", side_effect=AssertionError("cp must not run for WAL")):
+            with searcher._vector_snapshot(self.chroma):
+                pass
+        writer.close()
+        self.assertEqual(self._snapshot_rows(), [("seg", "VECTOR")])
+
+    def test_failed_sqlite_clone_falls_back_to_backup(self) -> None:
+        self._sqlite_source("delete").close()
+
+        def broken(args, **kwargs):
+            Path(args[-1]).write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, "cp")
+
+        with patch.object(searcher.sys, "platform", "darwin"), \
+                patch.object(searcher.subprocess, "run", side_effect=broken):
+            with searcher._vector_snapshot(self.chroma):
+                pass
+        self.assertEqual(self._snapshot_rows(), [("seg", "VECTOR")])
+
+    def _snapshot_without_clone(self, free_ratio: float) -> int:
+        """클론이 안 되는 디스크에서, 여유가 원본 크기의 free_ratio 배일 때 스냅샷을 뜬다."""
+        self._sqlite_source("delete").close()
+        size = (self.chroma / "chroma.sqlite3").stat().st_size
+        usage = shutil.disk_usage(self.chroma)._replace(free=int(size * free_ratio))
+        with patch.object(searcher.sys, "platform", "linux"), \
+                patch.object(searcher.shutil, "disk_usage", return_value=usage):
+            with searcher._vector_snapshot(self.chroma):
+                pass
+        return size
+
+    def test_full_copy_is_refused_when_it_could_fill_the_disk(self) -> None:
+        with self.assertRaises(OSError) as raised:
+            self._snapshot_without_clone(1.2)
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertFalse(self.snapshot.exists())
+        self.assertEqual([p.name for p in self.snapshot.parent.iterdir() if p.is_dir() and p != self.chroma], [])   # 만들다 만 폴더도 없다
+
+    def test_small_index_is_still_copied_on_a_nearly_full_disk(self) -> None:
+        self.assertLess(self._snapshot_without_clone(1.6), 100_000)   # 여유가 수십 KB 여도 작은 색인은 뜬다
+        self.assertEqual(self._snapshot_rows(), [("seg", "VECTOR")])
 
     def test_title_normalization(self) -> None:
         self.assertEqual(searcher.normalize_title("검색 최신성 기록됨"), searcher.normalize_title("검색최신성, 기록함."))
