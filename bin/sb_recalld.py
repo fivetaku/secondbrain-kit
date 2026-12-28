@@ -15,6 +15,7 @@
       계측 필드(2026-11-17, 순서·주입에는 영향 없음): gate.judge_id = 판정에 쓴 문서 id(없으면 null),
       gate.vectors = on(벡터 결합 순서 사용) | off(벡터가 켜져 있으나 이번 응답엔 못 씀 → 키워드 순서) | none(하이브리드 꺼짐),
       gate.rerank = 재순위기가 이번 순서에 쓰였는가, items[].lex_rank = 키워드 후보 안 순위(1부터, 벡터로만 잡혔으면 null)
+  GET /wiki?q=…&limit=3               {"enabled":bool, "items":[…], "gate":{…}} — 위키 볼트(sb_wiki, 설정 있을 때만)
 
   python bin/sb_recalld.py serve [--port 37791] [--idle-hours 6]
   python bin/sb_recalld.py ensure     # 떠 있지 않으면 백그라운드로 띄운다
@@ -40,6 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sb_config  # noqa: E402
+import sb_wiki  # noqa: E402
 
 PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
 DB = ''
@@ -1001,6 +1003,14 @@ def serve(port, idle_hours):
                     return self._send(200, dict(engine.recall(q, project, limit), db=DB))
                 except Exception as exc:  # noqa: BLE001
                     return self._send(500, {'error': str(exc)[:300]})
+            if url.path == '/wiki':   # 위키 볼트 검색 — 실패해도 회수를 막지 않게 항상 200 으로 돌려준다
+                try:
+                    q = (qs.get('q') or [''])[0][:500]
+                    limit = max(1, min(10, int((qs.get('limit') or ['3'])[0])))
+                    return self._send(200, wiki_search(engine, q, limit))
+                except Exception as exc:  # noqa: BLE001
+                    return self._send(200, {'enabled': True, 'items': [], 'error': str(exc)[:300],
+                                            'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}})
             return self._send(404, {'error': 'not found'})
 
     try:
@@ -1047,7 +1057,27 @@ def serve(port, idle_hours):
     return 0
 
 
-def query(text, project, limit, as_json, port=None):
+def wiki_search(engine, query, limit):
+    """위키 검색 — 질의 명사는 회수와 같은 방식으로 뽑고, 판정 문턱·흔한 단어 목록도 같은 것을 쓴다."""
+    if not sb_wiki.enabled():
+        return {'enabled': False, 'items': [], 'gate': {'matched': 0, 'coverage': 0.0, 'pass': False}}
+    sb_wiki.ensure_current()
+    return sb_wiki.search(engine.nouns(query), limit, TASK_WORDS, gate_pass)
+
+
+def wiki_section(text, limit=3, port=None, timeout=2.0):
+    """sb recall 에 붙일 위키 결과. 꺼져 있거나 서버가 제때 답하지 못하면 None(조용히 생략)."""
+    if os.environ.get('SB_WIKI', '1') == '0' or not sb_wiki.enabled():
+        return None
+    try:
+        url = base_url(port) + '/wiki?' + urllib.parse.urlencode({'q': text, 'limit': str(limit)})
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def query(text, project, limit, as_json, port=None, wiki=True):
     """sb recall — 상주 서버로 0.1초대 조회(없으면 띄우고 최대 15초 기다린다)."""
     if not ensure_running(port):
         deadline = time.time() + 15
@@ -1056,7 +1086,10 @@ def query(text, project, limit, as_json, port=None):
     url = base_url(port) + '/recall?' + urllib.parse.urlencode({'q': text, 'project': project, 'limit': str(limit)})
     with urllib.request.urlopen(url, timeout=10) as r:
         d = json.loads(r.read().decode('utf-8'))
+    w = wiki_section(text, port=port) if wiki else None
     if as_json:
+        if w is not None:
+            d['wiki'] = w
         print(json.dumps(d, ensure_ascii=False))
         return 0
     g = d['gate']
@@ -1068,6 +1101,12 @@ def query(text, project, limit, as_json, port=None):
                    reverse=True)
     for it in items:
         print('- #%d %s %s · %s' % (it['id'], it['date'], it['project'], it['title'][:110]))
+    witems = (w or {}).get('items') or []
+    for grp in sb_wiki.groups(witems):   # 구역([위키]·[노트]·…)마다 판정을 통과한 것만 — 없으면 구역 자체를 내지 않는다
+        lines = sb_wiki.format_lines(witems, 3, grp)
+        if lines:
+            print(sb_wiki.header(grp, len(lines)))
+            print('\n'.join(lines))
     return 0
 
 
@@ -1110,6 +1149,7 @@ def main():
     ap.add_argument('--global', dest='glob', action='store_true')
     ap.add_argument('--limit', type=int, default=8)
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--no-wiki', dest='no_wiki', action='store_true', help='위키 볼트 결과를 붙이지 않는다')
     ap.add_argument('--port', type=int, default=PORT)
     ap.add_argument('--idle-hours', type=float, default=float(os.environ.get('SB_RECALLD_IDLE_HOURS', '6')))
     a = ap.parse_args()
@@ -1123,7 +1163,7 @@ def main():
             project = sb_scope.memory_project(os.getcwd())
         else:
             project = os.path.basename(os.path.normpath(os.getcwd()))
-        return query(a.text, project, a.limit, a.json, a.port)
+        return query(a.text, project, a.limit, a.json, a.port, wiki=not a.no_wiki)
     if a.cmd == 'stop':
         try:
             urllib.request.urlopen(base_url(a.port) + '/shutdown', timeout=3).read()

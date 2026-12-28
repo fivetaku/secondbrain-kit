@@ -634,6 +634,23 @@ def _excerpt_context(fresh, project):
     return EXCERPT_HEADER + ("\n" + "\n".join(lines) if lines else "")
 
 
+def wiki_context(wiki):
+    """위키 주입 구역. 정본 구역은 [세컨브레인 회수·위키], 나머지 구역은 구역 이름으로 따로(정본 아님 표시)."""
+    ctx = ""
+    canon = [w for w in wiki if (w.get("group") or WIKI_GROUP) == WIKI_GROUP]
+    if canon:
+        ctx += ("\n[세컨브레인 회수·위키] 관련 있을 수 있는 LLM Wiki 정본 페이지(제목만). "
+                "실제로 관련 있으면 `sb wiki read '<이름>'` 으로 읽어 쓰고, 아니면 무시한다.\n"
+                + "\n".join("- [[%s]] %s %s · %s" % (w["page"], w.get("updated") or "-", w.get("domain") or "-",
+                                                     (w.get("title") or "")[:80]) for w in canon))
+    for g in dict.fromkeys(w.get("group") for w in wiki if w not in canon):   # 정본이 아닌 구역 — 참고 자료로만 쓴다
+        ctx += ("\n[세컨브레인 회수·%s] 관련 있을 수 있는 %s(제목만, 정본 아님 — 기록 당시 내용). "
+                "실제로 관련 있으면 `sb wiki read '<이름>'` 으로 읽어 쓰고, 아니면 무시한다. 이름은 '볼트:경로'다.\n" % (g, g)
+                + "\n".join("- [[%s]] %s · %s" % (w["page"], w.get("date") or w.get("updated") or "-",
+                                                   (w.get("title") or "")[:80]) for w in wiki if w.get("group") == g))
+    return ctx
+
+
 def render_context(fresh, project):
     if fresh and os.environ.get("SB_RECALL_DELIVERY") == "excerpt":
         try:
@@ -684,6 +701,70 @@ def recalld_search(prompt: str, project: str):
     return [{"id": it["id"], "date": it.get("date", ""), "kind": "", "title": it.get("title", ""),
              "project": it.get("project", ""), **({"pass": bool(it["pass"])} if "pass" in it else {})}
             for it in d.get("items", [])]
+
+
+# 위키 볼트 주입(2026-11-14, 사용자 결정) — 명시적 sb recall 보다 훨씬 엄격하게 건다.
+# 실측(최근 프롬프트 300건): sb recall 과 같은 판정이면 62%에 위키가 붙는다(긴 자연어 프롬프트는 긴 위키 본문과 쉽게 겹침).
+# 제목 단어 2개 이상 + 제목 덮음 비율 0.4 이상이면 2.7%이고 표본이 모두 타당했다. 0.3대는 맞는 것과 틀린 것이 섞였다.
+WIKI_INJECT = os.environ.get("SB_WIKI_INJECT", "1") != "0"
+WIKI_MAX = int(os.environ.get("SB_WIKI_INJECT_MAX", "2"))
+WIKI_TITLE_HITS = 2
+WIKI_GROUP = "위키"   # sb_wiki.DEFAULT_GROUP — 정본 구역. 다른 구역(노트 등)은 따로 세고 따로 표시한다
+WIKI_TITLE_COV = float(os.environ.get("SB_WIKI_INJECT_COV", "0.4"))
+
+
+# 자동 주입에서 뺄 볼트. 정본은 config/wiki.json 의 볼트별 "inject": false 다 — 사람이 검토하지 않은 글이 쌓이는 볼트
+# (에이전트가 남긴 기록 등)가 제목만으로도 다음 세션에 지시처럼 들어가지 않게. sb recall·sb wiki search 로 찾는 것은 그대로.
+# SB_WIKI_INJECT_EXCLUDE(쉼표 구분, 기본 없음)는 설정 파일을 못 고칠 때 쓰는 덮어쓰기 — 볼트 이름이나 구역 이름과
+# 대소문자 무시하고 정확히 같으면 뺀다.
+WIKI_INJECT_EXCLUDE = tuple(x.strip().lower() for x in
+                            os.environ.get("SB_WIKI_INJECT_EXCLUDE", "").split(",") if x.strip())
+
+
+def wiki_inject_excluded(item) -> bool:
+    """이 결과를 자동 주입에서 빼야 하나 — 볼트 설정이 inject:false 이거나, 볼트·구역 이름이 제외 목록에 있다.
+    볼트 이름은 결과의 vault 항목으로 본다(구역을 따로 적지 않은 볼트는 page 에 볼트 접두어가 없다)."""
+    if item.get("inject") is False:
+        return True
+    names = {str(item.get("vault") or "").lower(), str(item.get("group") or "").lower()} - {""}
+    return any(x in names for x in WIKI_INJECT_EXCLUDE)
+
+
+def wiki_name_safe(item) -> bool:
+    """자동 주입 문구는 "sb wiki read '<이름>'" 으로 읽으라고 안내한다. 이름에 따옴표·셸 기호가 든 페이지는 그 안내를 따라
+    명령을 만들 때 다른 명령이 끼어들 수 있으므로 자동 주입하지 않는다(판정은 sb_wiki.name_safe — 못 부르면 넣지 않는다)."""
+    try:
+        import sb_wiki
+        return sb_wiki.name_safe(item.get("page"))
+    except Exception:
+        return False
+
+
+def wiki_pick(items):
+    """/wiki 결과에서 자동 주입할 페이지만 고른다 — 판정 통과 + 제목 단어 2개 이상 + 제목 덮음 비율 문턱, 자동 주입을 끈 볼트 빼고."""
+    return [it for it in items or [] if it.get("pass") and it.get("title_hits", 0) >= WIKI_TITLE_HITS
+            and it.get("title_cov", 0.0) >= WIKI_TITLE_COV and not wiki_inject_excluded(it) and wiki_name_safe(it)]
+
+
+def wiki_search(prompt: str):
+    """주입할 위키 페이지 목록. 꺼져 있거나 서버가 0.8초 안에 답하지 못하면 [] — 프롬프트를 늦추지 않는다.
+    붙여 넣은 내용·코드·URL 은 빼고 묻는다(남의 글에 들어 있는 단어로 위키가 붙지 않게)."""
+    if not WIKI_INJECT or WIKI_MAX <= 0:
+        return []
+    try:
+        import sb_recalld
+        import sb_wiki
+        if not sb_wiki.enabled():
+            return []
+        q = " ".join(_PASTED.sub(" ", prompt).split())[:500]
+        if len(q) < MIN_PROMPT:
+            return []
+        url = sb_recalld.base_url() + "/wiki?" + urllib.parse.urlencode({"q": q, "limit": "3"})
+        with urllib.request.urlopen(url, timeout=0.8) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return []
+    return wiki_pick(d.get("items"))
 
 
 FRESH_MINUTES = 20   # observations younger than this are "what is happening right now", not recall
@@ -1085,9 +1166,11 @@ def main():
 def _main_locked(raw, prompt, sid, project, state_path, corr):
     client = detect_client(raw)
     ph = prompt_hash(prompt)
+    seen_wiki = set()
     try:
         st = json.load(open(state_path, encoding="utf-8")); seen = set(st.get("ids", []))
         last = st.get("last_prompt_sha") or (prompt_hash(st["last_prompt"]) if st.get("last_prompt") else "")
+        seen_wiki = set(st.get("wiki", []))
     except Exception:
         seen, last = set(), ""
     if ph == last:      # identical re-submission → nothing new to add
@@ -1116,23 +1199,35 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     items = refine(enrich(items, sid), prompt, project)
     fresh = [it for it in items if it["id"] not in seen][:MAX_ITEMS]
     hint = TIME_HINT if is_history_question(prompt) else ""
+    # 위키는 관측 회수가 늦어 워커로 내려간 경우에도 따로 묻는다(위키 조회는 수십 ms, 서버가 죽었으면 바로 실패해 빈 목록).
+    # 세션에서 한 번 보인 페이지는 다시 넣지 않는다.
+    # 구역(위키·노트 …)마다 WIKI_MAX 건까지 — 큰 구역이 정본 위키 자리를 차지하지 않게 따로 센다.
+    wiki, per_group = [], {}
+    for w in (wiki_search(prompt) if BACKEND == "recalld" else []):
+        g = w.get("group") or WIKI_GROUP
+        if w.get("page") in seen_wiki or per_group.get(g, 0) >= WIKI_MAX:
+            continue
+        per_group[g] = per_group.get(g, 0) + 1
+        wiki.append(w)
     recall_log(_traced({"sid": hashlib_sid(sid), "project": project, "ids": [it["id"] for it in fresh],
                         "hint": bool(hint), "gated": gated, "ms": int((time.time() - t0) * 1000),
+                        **({"wiki": [w["page"] for w in wiki]} if wiki else {}),
                         "prompt_sha": hashlib_sid(prompt.strip()), "cand": LAST.get("cand", []), "gate": LAST.get("gate"),
                         "kept": [it["id"] for it in items], "max": MAX_ITEMS,
                         **({"enrich_failed": LAST["enrich_failed"]} if LAST.get("enrich_failed") else {})},
                        cands, items, fresh, seen, project, fell, client))
-    if not fresh and not hint:
+    if not fresh and not hint and not wiki:
         emit(corr)
         return
-    ctx = render_context(fresh, project)
+    ctx = (render_context(fresh, project) + wiki_context(wiki)).lstrip("\n")
     if hint:
         ctx = (ctx + "\n" + hint).strip()
     if corr:
         ctx = corr + "\n\n" + ctx
     try:
-        write_json_atomic(state_path, {"ids": sorted(seen | {it["id"] for it in fresh}), "last_prompt_sha": ph,
-                                       "updated": time.time()})
+        write_json_atomic(state_path, {"ids": sorted(seen | {it["id"] for it in fresh}),
+                                       "wiki": sorted(seen_wiki | {w["page"] for w in wiki}),
+                                       "last_prompt_sha": ph, "updated": time.time()})
     except Exception:
         pass
     # recall_gate 의 Stop 게이트 기준 시각 — 기간·이력 질문에만 건다(회수 목록만 붙은 프롬프트는 제외: 매 답변 되돌림 방지)

@@ -548,6 +548,21 @@ def check_recall(db) -> Dict[str, Any]:
             'fix': None if ok else 'ko'}
 
 
+def check_wiki():
+    """위키 볼트 색인(sb_wiki) — config/wiki.json 이 있을 때만 점검한다. 색인이 없거나 비면 경고(`sb wiki build`)."""
+    try:
+        import sb_wiki
+        st = sb_wiki.status()
+    except Exception as e:  # noqa: BLE001
+        return {'ok': False, 'msg': '위키 색인 점검 실패: {}'.format(e)[:120]}
+    if not st.get('enabled'):
+        return None
+    ok = st.get('documents', 0) > 0 and not st.get('error')
+    return {'ok': ok, 'documents': st.get('documents', 0), 'last_build': st.get('last_build'),
+            'vaults': [v['name'] for v in st.get('vaults', [])],
+            'msg': '' if ok else '위키 색인 비어 있음 — `sb wiki build`'}
+
+
 def check_reranker() -> Dict[str, Any]:
     """회수 서버 재순위기가 적재에 실패했는가(패키지·모델 없음 포함). 서버가 꺼져 있거나 아직 적재 중이면 판정하지 않는다.
     재순위가 꺼지면 회수는 돌지만 무관한 기록이 앞에 오는 일이 늘어난다(2026-12-05 한 PC 재생: 주입 항목 중
@@ -710,6 +725,9 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
     out['claude-mem-version'] = check_claude_mem_version()
     out['nightly'] = check_nightly()
     out['automemory'] = check_automemory()
+    wiki = check_wiki()
+    if wiki is not None:
+        out['wiki'] = wiki
     try:
         with closing(_ro(sb_config.claude_mem_db())) as db:
             ids = [r[0] for r in db.execute('SELECT id FROM observations')]
