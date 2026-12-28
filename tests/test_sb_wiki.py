@@ -139,9 +139,30 @@ class BuildTests(WikiCase):
         try:
             os.symlink(self.vault / 'wiki' / 'digests' / 'weekly.md', self.vault / 'wiki' / 'link-weekly.md')
             os.symlink(self.vault / '.private' / 'memo.md', self.vault / 'wiki' / 'link-memo.md')
+            (self.vault / 'raw' / 'source.md').write_text('# 원문\n\n색인 대상이 아닌 폴더', encoding='utf-8')
+            os.symlink(self.vault / 'raw' / 'source.md', self.vault / 'wiki' / 'link-raw.md')
         except (OSError, NotImplementedError):
             self.skipTest('symlink unavailable')
         self.assertEqual(sb_wiki.build()['documents'], 1)
+
+    def test_exclude_matches_korean_names_in_either_unicode_form(self) -> None:
+        """맥이 풀어 쓴 꼴(NFD)로 돌려주는 한글 폴더 이름도 설정에 적은 이름(NFC)과 같은 것으로 본다."""
+        import unicodedata
+        nfd = unicodedata.normalize('NFD', '요약')
+        (self.vault / 'wiki' / nfd).mkdir()
+        (self.vault / 'wiki' / nfd / 'weekly.md').write_text('# 주간 요약\n\n제외한 글', encoding='utf-8')
+        self.page('alpha', '상태조건 필터 설계', '본문')
+        self.enable(exclude=['wiki/요약'])
+        self.assertEqual(sb_wiki.build()['documents'], 1)
+        self.assertTrue(sb_wiki._under('wiki/' + nfd + '/weekly.md', ['wiki/요약']))
+
+    def test_unclosed_links_do_not_slow_down_plain_text(self) -> None:
+        import time as _time
+        began = _time.perf_counter()
+        out = sb_wiki._plain('[[' * 200_000 + ' [[대상|표시]] [[이름]]')
+        self.assertLess(_time.perf_counter() - began, 2.0)
+        self.assertIn('대상 표시', out)
+        self.assertIn('이름', out)
 
     def test_inject_setting_other_than_true_turns_injection_off(self) -> None:
         for value, expected in ((True, True), (False, False), ('false', False), (0, False), (None, False)):

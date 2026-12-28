@@ -26,6 +26,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import closing
 from pathlib import Path
 
@@ -94,8 +95,27 @@ def _config_hash(vaults: list) -> str:
     return hashlib.sha256(json.dumps(key, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
 
 
+def _nfc(text: str) -> str:
+    """경로 비교용 — 맥은 한글 파일 이름을 풀어 쓴 꼴(NFD)로 돌려줄 수 있어, 설정에 적은 이름과 글자가 달라 보인다."""
+    return unicodedata.normalize('NFC', text)
+
+
+def _under(rel: str, folders) -> bool:
+    """rel(볼트 기준 경로)이 folders 중 하나이거나 그 아래인가. '.' 은 볼트 전체."""
+    rel = _nfc(rel)
+    return any(f in ('', '.') or rel == f or rel.startswith(f + '/') for f in (_nfc(x) for x in folders))
+
+
+def _wanted(vault: dict, rel: str) -> bool:
+    """색인 대상인가 — include 아래이고, exclude 아래가 아니고, 숨김 폴더·파일이 아니고, .md 다."""
+    parts = rel.split('/')
+    return (rel.endswith('.md') and _under(rel, vault['include']) and not _under(rel, [e for e in vault['exclude'] if e])
+            and not any(part.startswith('.') for part in parts))
+
+
 def _files(vault: dict):
-    """볼트의 색인 대상 .md 파일 (상대경로, 절대경로). 볼트 밖을 가리키는 링크는 건너뛴다."""
+    """볼트의 색인 대상 .md 파일 (상대경로, 절대경로). 같은 규칙(_wanted)을 보이는 경로와 링크가 가리키는 진짜 경로에
+    모두 건다 — 색인 폴더 안의 링크로 볼트 밖, 색인 대상이 아닌 폴더, 제외한 폴더, 숨김 폴더를 읽지 않게."""
     root = vault['root']
     for inc in vault['include']:
         base = (root / inc)
@@ -103,22 +123,14 @@ def _files(vault: dict):
             continue
         for p in sorted(base.rglob('*.md')):
             rel = p.relative_to(root).as_posix()
-            if any(rel == ex or rel.startswith(ex + '/') for ex in vault['exclude']):
-                continue
-            if any(part.startswith('.') for part in p.relative_to(root).parts):
+            if not _wanted(vault, rel):
                 continue
             try:
                 real = p.resolve()
-                inside = real.relative_to(root)
+                real_rel = real.relative_to(root).as_posix()
             except (OSError, ValueError):
                 continue
-            # 링크가 가리키는 진짜 경로에도 같은 제외 규칙을 건다 — 색인 폴더 안의 링크로 제외한 폴더·숨김 폴더를 읽지 않게
-            real_rel = inside.as_posix()
-            if any(real_rel == ex or real_rel.startswith(ex + '/') for ex in vault['exclude']):
-                continue
-            if any(part.startswith('.') for part in inside.parts):
-                continue
-            if real.is_file():
+            if _wanted(vault, real_rel) and real.is_file():
                 yield rel, real
 
 
@@ -138,8 +150,9 @@ def _split(text: str):
 
 
 def _plain(body: str) -> str:
-    body = re.sub(r'\[\[([^\]|]+)\|([^\]]+)\]\]', r'\1 \2', body)   # [[대상|표시]] → 둘 다 남긴다
-    body = re.sub(r'\[\[([^\]]+)\]\]', r'\1', body)
+    # 길이를 묶고 '['·줄바꿈을 건너지 않게 한다 — 닫히지 않은 '[[' 가 많은 파일에서 느려지지 않게
+    body = re.sub(r'\[\[([^\[\]|\n]{1,300})\|([^\[\]\n]{1,300})\]\]', r'\1 \2', body)   # [[대상|표시]] → 둘 다 남긴다
+    body = re.sub(r'\[\[([^\[\]\n]{1,300})\]\]', r'\1', body)
     return re.sub(r'[`*_>#|]+', ' ', body)
 
 
