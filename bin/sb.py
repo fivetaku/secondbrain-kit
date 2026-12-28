@@ -11,6 +11,7 @@
   sb scope [경로]                                             이 폴더의 scope 확인
   sb prompt-id '<발화 일부>'                                  상태층 검증용 user_prompts.id 찾기
   sb health [--fix] [--json]                                  기록층 건강 점검(워커·Ollama·야간 배치·동기화·벡터)
+  sb filter build|explain <관측id>|stats|mode [off|shadow|on]  상태층 조건 필터(기본 꺼짐 — 조건 색인 생성·판정 설명)
   sb index                                                    한국어 색인 증분 갱신
   sb nightly [--with-consolidate]                             야간 배치 수동 실행
   sb consolidate ...                                          주간 통합 수동 실행
@@ -34,6 +35,7 @@ ROUTES = {
     'automemory': 'sync_automemory.py', 'timeline': 'sb_timeline.py', 'relabel': 'sb_relabel.py', 'pii-sweep': 'sb_pii_sweep.py',
     'health': 'sb_health.py', 'rules': 'sb_rules.py', 'context': 'sb_context.py', 'vault': 'sb_vault.py',
     'setup': 'sb_setup.py', 'sources': 'sb_sources.py', 'meeting': 'sb_meeting.py',
+    'filter': 'sb_filter.py',
 }
 
 
