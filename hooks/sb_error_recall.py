@@ -57,13 +57,28 @@ def arm(sid: str) -> str:
 
 
 def recall(query: str):
-    url = _recalld_url() + "/recall?" + urllib.parse.urlencode({"q": query[:QUERY_CHARS], "limit": str(MAX_ITEMS)})
+    """오류 문구로 회수. 상태층 필터 인자(목적·조회 범위)와 자동 주입 제외 목록을 일반 주입과 같게 건다.
+    필터가 꺼져 있고 설정도 없으면 요청·결과가 예전과 같다. 조회 범위(SB_ALLOWED_SCOPES)가 걸렸는데 필터를 못 쓰면
+    예외를 그대로 올려 회수를 하지 않는다(닫힘)."""
+    params = {"q": query[:QUERY_CHARS], "limit": str(MAX_ITEMS)}
+    try:
+        import sb_filter
+        params.update(sb_filter.request_params("inject"))
+        prefixes = sb_filter.inject_exclude_prefixes()
+    except Exception:
+        if (os.environ.get("SB_ALLOWED_SCOPES") or "").strip() or (os.environ.get("SB_RECALL_INJECT_EXCLUDE") or "").strip():
+            raise
+        sb_filter, prefixes = None, ()
+    url = _recalld_url() + "/recall?" + urllib.parse.urlencode(params)
     with urllib.request.urlopen(url, timeout=RECALLD_TIMEOUT) as r:
         d = json.loads(r.read().decode())
     if not (d.get("gate") or {}).get("pass"):
         return []
+    if sb_filter is not None and not sb_filter.range_enforced(params, d):   # 조회 범위를 모르는 옛 서버 — 쓰지 않는다
+        return []
     return [{"id": int(it["id"]), "title": it.get("title") or "", "date": it.get("date") or "", "project": it.get("project") or ""}
-            for it in d.get("items", [])][:MAX_ITEMS]
+            for it in d.get("items", [])
+            if not (prefixes and sb_filter.inject_excluded(it.get("project"), prefixes))][:MAX_ITEMS]
 
 
 def log(rec: dict):

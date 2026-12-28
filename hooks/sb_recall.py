@@ -579,7 +579,8 @@ EXCERPT_BODY_CHARS = 900
 
 def _title_context(fresh):
     """Render the existing title delivery without changing its output."""
-    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}" for it in fresh]
+    lines = [f"- #{it['id']} {it['date']} {it.get('project','')[:18]} · {it['title'][:70]}"
+             + (f" ⚑{it['note'][:80]}" if it.get("note") else "") for it in fresh]
     bodies = _bodies([it["id"] for it in fresh[:BODIES]]) if BODIES > 0 else {}
     if bodies:   # 상위 N건은 요지 한 줄을 같이 — 제목만으로는 관련 여부 판단·활용이 안 된다
         lines = [ln + (("\n    ↳ " + bodies[it["id"]]) if it["id"] in bodies else "") for ln, it in zip(lines, fresh)]
@@ -634,6 +635,36 @@ def _excerpt_context(fresh, project):
     return EXCERPT_HEADER + ("\n" + "\n".join(lines) if lines else "")
 
 
+def scope_restricted() -> bool:
+    """이 세션에 조회 범위 제한(SB_ALLOWED_SCOPES)이 걸려 있나. 판정 자체를 못 하면 걸린 것으로 본다."""
+    if not (os.environ.get("SB_ALLOWED_SCOPES") or "").strip():
+        return False
+    try:
+        import sb_filter
+        return sb_filter.allowed_scopes_env() is not None
+    except Exception:
+        return True
+
+
+def range_filter(items, project: str, cwd: str):
+    """워커 폴백 결과에 회수 서버와 같은 상태층 조건 필터를 건다(조회 범위가 걸린 세션에서만 부른다).
+    워커는 필터를 모르므로 여기서 건다. 필터를 못 쓰면 아무것도 넣지 않는다(닫힘) — 범위 밖 기록이 새지 않게."""
+    if not items:
+        return []
+    try:
+        import sb_filter
+        import sb_recalld
+        ids = [it["id"] for it in items]
+        params = sb_recalld.recall_params("", project, len(ids), cwd or None, "inject")
+        ctx = sb_filter.Ctx(purpose="inject", scope_id=params.get("scope") or None, project=project or None,
+                            allowed_scopes=sb_filter.allowed_scopes_env())
+        res = sb_filter.apply(ids, sb_recalld.Engine._meta(ids), ctx)
+    except Exception:
+        return []
+    by_id = {it["id"]: it for it in items}
+    return [{**by_id[i], "note": (res.notes.get(i) or {}).get("note", "")} for i in res.kept if i in by_id]
+
+
 def render_context(fresh, project):
     if fresh and os.environ.get("SB_RECALL_DELIVERY") == "excerpt":
         try:
@@ -658,14 +689,19 @@ def recalld_timeout() -> float:
     return v if v > 0 else RECALLD_TIMEOUT_DEFAULT
 
 
-def recalld_search(prompt: str, project: str):
-    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백)."""
+def recalld_search(prompt: str, project: str, cwd: str = ""):
+    """상주 서버 결과. 문턱 미달이면 [] (주입 안 함), 서버가 없으면 None(띄우고 폴백).
+    상태층 조건 필터(sb_filter)는 서버가 적용한다 — scope 와 조회 범위만 넘긴다."""
     try:
         import sb_recalld
-        url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
-            {"q": prompt[:QUERY_CHARS], "project": project, "limit": str(FETCH)})
+        import sb_filter
+        params = sb_recalld.recall_params(prompt[:QUERY_CHARS], project, FETCH, cwd or None, "inject")
+        url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(params)
         with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
             d = json.loads(r.read().decode("utf-8"))
+        if not sb_filter.range_enforced(params, d):   # 조회 범위를 모르는 옛 서버 — 그 결과는 쓰지 않는다(닫힘)
+            TRACE["recalld"] = "range"
+            return []
     except Exception as exc:
         TRACE["recalld"] = _recalld_error(exc)   # 계측: 왜 워커로 넘어갔나
         try:
@@ -682,11 +718,20 @@ def recalld_search(prompt: str, project: str):
     if not (d.get("gate") or {}).get("pass"):
         return []
     return [{"id": it["id"], "date": it.get("date", ""), "kind": "", "title": it.get("title", ""),
-             "project": it.get("project", ""), **({"pass": bool(it["pass"])} if "pass" in it else {})}
+             "project": it.get("project", ""), "note": (it.get("filter") or {}).get("note", ""),
+             **({"pass": bool(it["pass"])} if "pass" in it else {})}
             for it in d.get("items", [])]
 
 
 FRESH_MINUTES = 20   # observations younger than this are "what is happening right now", not recall
+# 자동 주입에서 뺄 project 접두어(쉼표 구분, 기본 없음). 사람이 검토하지 않은 기록이 쌓이는 project(예: 에이전트가
+# 외부 경로로 남긴 기록)를 적어 두면, 그 기록이 다음 세션에 지시처럼 들어가지 않는다. sb recall 로 직접 찾는 것은 그대로.
+# 예: SB_RECALL_INJECT_EXCLUDE=agent-,bot-
+INJECT_EXCLUDE_PREFIXES = tuple(x.strip() for x in os.environ.get("SB_RECALL_INJECT_EXCLUDE", "").split(",") if x.strip())
+
+
+def inject_excluded(project: str) -> bool:
+    return bool(project) and any(project.startswith(p) for p in INJECT_EXCLUDE_PREFIXES)
 
 
 def enrich(items, content_session_id: str):
@@ -723,6 +768,11 @@ def enrich(items, content_session_id: str):
             _t_drop(it["id"], "own_session")
             continue
         d, proj, ep, md = meta.get(it["id"], ("", "", 0, ""))
+        if INJECT_EXCLUDE_PREFIXES:   # 제외 목록을 건 PC 에서만 — project 를 모르는 기록(DB 에 없는 id 포함)도 함께 뺀다
+            project = proj or it.get("project") or ""
+            if not project or inject_excluded(project):
+                _t_drop(it["id"], "inject_excluded")
+                continue
         # 소급 적재(import/backfill/automemory-sync)는 created_at 이 적재 시각일 뿐 "지금 벌어지는 일"이 아니다.
         imported = any(k in md for k in ('"kind":"import"', '"kind":"automemory-sync"', 'backfill'))
         if ep and ep > cutoff and not imported:
@@ -744,18 +794,13 @@ CROSS_MIN_SHARED = 2
 
 
 def superseded_ids():
-    """자동 메모리 동기화가 새 판으로 대체한 옛 관측 + 삭제된 메모리 파일의 관측 — 회수에서 뺀다."""
+    """자동 메모리 동기화가 새 판으로 대체한 옛 관측 + 삭제된 메모리 파일의 관측 — 회수에서 뺀다.
+    정본은 bin/sb_filter.superseded_ids (서버와 훅이 같은 목록을 쓴다)."""
     try:
-        st = json.load(open(sb_config.sb_path("index", "automemory_state.json"), encoding="utf-8"))
+        import sb_filter
+        return sb_filter.superseded_ids()
     except Exception:
         return set()
-    out = set()
-    for entry in st.values():
-        if isinstance(entry, dict):
-            out.update(i for i in entry.get("supersedes", []) if isinstance(i, int))
-            if entry.get("deleted_at"):
-                out.update(i for i in entry.get("obs_ids", [entry.get("obs_id")]) if isinstance(i, int))
-    return out
 
 
 def _tokens(s: str):
@@ -1099,12 +1144,16 @@ def _main_locked(raw, prompt, sid, project, state_path, corr):
     items = None
     gated = False              # 관련도 문턱을 통과한 주입인가(Stop 게이트는 이때만 되돌린다)
     if BACKEND == "recalld":   # 상주 한국어 형태소 색인 + 관련도 문턱(eval/retrieval_eval.py 근거)
-        items = recalld_search(prompt, project)
+        items = recalld_search(prompt, project, str(raw.get("cwd") or ""))
         gated = bool(items)
     fell = BACKEND == "recalld" and items is None   # 계측: recalld 가 답하지 못해 워커로 넘어갔는가
     if items is None:          # 서버가 아직 안 떴으면 이번만 워커로(서버는 백그라운드로 띄워 둔다)
         try:
             items = search(prompt, project)
+            # 워커 폴백은 회수 서버의 조건 필터를 거치지 않는다. 조회 범위(SB_ALLOWED_SCOPES)가 걸린 세션이면
+            # 같은 필터를 여기서 건다 — 서버가 내려가 있을 때 범위 밖 기록이 새지 않게.
+            if scope_restricted():
+                items = range_filter(items, project, str(raw.get("cwd") or ""))
         except Exception as exc:
             # 두 백엔드 모두 실패 — '관련 기록 없음'과 구분되게 알리고 기록한다(프롬프트는 남기지 않음).
             recall_log({"sid": hashlib_sid(sid), "project": project, "failed": type(exc).__name__,

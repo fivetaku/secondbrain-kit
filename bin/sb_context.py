@@ -119,8 +119,17 @@ def recall(query: str, project: str = '') -> Optional[List[Dict[str, Any]]]:
     if project:
         params['project'] = project
     try:
+        # 상태층 필터 인자(목적·조회 범위). 필터가 꺼져 있고 SB_ALLOWED_SCOPES 도 없으면 {} — 요청이 예전과 같다.
+        import sb_filter
+        params.update(sb_filter.request_params('context'))
+    except Exception:  # noqa: BLE001 — 조회 범위가 걸렸는데 인자를 못 만들면 회수를 하지 않는다(닫힘)
+        if (os.environ.get('SB_ALLOWED_SCOPES') or '').strip():
+            return None
+    try:
         with urllib.request.urlopen(recalld_url() + '/recall?' + urllib.parse.urlencode(params), timeout=RECALLD_TIMEOUT) as r:
             d = json.loads(r.read().decode('utf-8'))
+        if 'allowed' in params and not isinstance(d.get('filter'), dict):
+            return None   # 조회 범위를 걸었는데 서버가 필터를 모른다(옛 서버) — 그 결과는 쓰지 않는다
         return d.get('items', []) if (d.get('gate') or {}).get('pass') else []
     except (OSError, ValueError, AttributeError):
         return None
